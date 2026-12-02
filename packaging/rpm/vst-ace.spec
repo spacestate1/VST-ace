@@ -21,7 +21,7 @@
 %global _find_debuginfo_dwz_opts %{nil}
 
 Name:           vst-ace
-Version:        0.3.5
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Run Windows, macOS and Linux audio plug-ins natively, without Wine
 
@@ -213,6 +213,15 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/studiogtk.desktop
 %{_mandir}/man1/studiogtk.1*
 
 %changelog
+* Tue Dec 01 2026 Connor McRann <cmcrann@protonmail.com> - 0.4.0-1
+- VST3 and bridged plug-ins save and restore their own state; panic,
+  stop and plug-in switches release every VST3 note.
+- Native plug-in editors fill the pane, follow the window and zoom with
+  Ctrl+wheel; editor keys, modifiers, wheel and double-clicks fixed.
+- Tracker: Rec records the song or a part to a WAV, a number of times
+  through or until Stop; songs reopen the exact plug-in files their
+  sounds were saved from.
+
 * Sat Nov 07 2026 Connor McRann <cmcrann@protonmail.com> - 0.3.5-1
 - The DAW bridge reads a relative path in a .vstace from the .vstace's own
   folder, and says which path it tried when the file is not there.
