@@ -61,6 +61,18 @@ int trk_key_note(int key, int octave)
     return n >= 12 && n <= 127 ? n : -1;
 }
 
+/* A note moved by `by` semitones, clamped where entry stops: C-0 (12) to G-9
+ * (127). A note already below C-0 -- a MIDI keyboard or a take can put one
+ * there -- has nothing to clamp to at C-0, so its floor is MIDI 0: clamped at
+ * 12, "down" would move it UP, and "up a semitone" would jump it to C-0. A
+ * move never goes the wrong way. */
+static uint8_t shift_note(int note, int by)
+{
+    const int lo = note < 12 ? 0 : 12;
+    const int n = note + by;
+    return (uint8_t)(n < lo ? lo : n > 127 ? 127 : n);
+}
+
 /* Move every note of one track by `semis`, so that changing the track's
  * octave does not leave what was typed sounding where it no longer reads.
  * Every pattern is walked, as the save loop walks them, not just the ones
@@ -69,13 +81,12 @@ int trk_key_note(int key, int octave)
  * Returns the notes moved. The caller holds the lock. */
 static int shift_track_notes(trk_song *s, int track, int semis)
 {
-    int p, r, n, moved = 0;
+    int p, r, moved = 0;
     for (p = 0; p < TRK_PATTERNS; p++)
         for (r = 0; r < s->pattern[p].rows; r++) {
             trk_cell *c = &s->pattern[p].cell[r][track];
             if (c->note > 127) continue;   /* TRK_NOTE_OFF or TRK_EMPTY */
-            n = c->note + semis;
-            c->note = (uint8_t)(n < 12 ? 12 : n > 127 ? 127 : n);
+            c->note = shift_note(c->note, semis);
             moved++;
         }
     return moved;
@@ -436,13 +447,20 @@ int trk_cut(trk_engine *e, trk_editor *ed)
 static int paste(trk_engine *e, trk_editor *ed, int mix)
 {
     trk_song *s = trk_song_of(e);
-    int r, t, h, w, rows, top = ed->row, left = ed->track;
+    int r, t, h, w, rows, nt, top, left;
     if (!ed->edit || !clip.rows) return 0;
     trk_lock(e);
     rows = s->pattern[ed->pattern].rows;
+    nt = s->ntracks < 1 ? 1 : s->ntracks > TRK_TRACKS ? TRK_TRACKS : s->ntracks;
+    /* The cursor kept inside the pattern, as trk_key keeps it: the pattern
+     * may have been shortened, or tracks taken away, since it last moved. */
+    if (ed->row >= rows) ed->row = rows - 1;
+    if (ed->track >= nt) ed->track = nt - 1;
+    top = ed->row;
+    left = ed->track;
     /* Cut off at the pattern's last row and the last track. */
     h = clip.rows < rows - top ? clip.rows : rows - top;
-    w = clip.tracks < s->ntracks - left ? clip.tracks : s->ntracks - left;
+    w = clip.tracks < nt - left ? clip.tracks : nt - left;
     trk_undo_push(e);
     for (r = 0; r < h; r++)
         for (t = 0; t < w; t++) {
@@ -597,8 +615,8 @@ int trk_key(trk_engine *e, trk_editor *ed, int key)
 
     /* Transpose: the selection, or the cell under the cursor; edit mode
      * only, as every change to the pattern is. Notes go no lower than C-0
-     * nor higher than G-9, where entry stops; note-offs and empty cells
-     * stay. */
+     * nor higher than G-9, where entry stops (one already below C-0 no lower
+     * than MIDI 0: see shift_note); note-offs and empty cells stay. */
     case TRK_K_TRANSPOSE_DOWN: case TRK_K_TRANSPOSE_UP:
     case TRK_K_TRANSPOSE_OCT_DOWN: case TRK_K_TRANSPOSE_OCT_UP: {
         const int by = key == TRK_K_TRANSPOSE_DOWN ? -1 : key == TRK_K_TRANSPOSE_UP ? 1
@@ -614,10 +632,8 @@ int trk_key(trk_engine *e, trk_editor *ed, int key)
         for (r = r0; r <= r1; r++)
             for (t = t0; t <= t1; t++) {
                 trk_cell *c = &s->pattern[ed->pattern].cell[r][t];
-                int n;
                 if (c->note > 127) continue;
-                n = c->note + by;
-                c->note = (uint8_t)(n < 12 ? 12 : n > 127 ? 127 : n);
+                c->note = shift_note(c->note, by);
             }
         break;
     }

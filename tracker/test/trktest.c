@@ -45,7 +45,7 @@
  * have no use for it. */
 void trk_sample_stats(trk_engine *e, int *pending, int *played, int *controlled);
 
-#define MAXEV 4096
+#define MAXEV 16384     /* every event the suite receives: room past the end loses note-offs */
 
 typedef struct { double t; int rx, type, ch, note, vel, param, value; } rec;
 
@@ -355,6 +355,100 @@ int main(void)
         check(all_released(0, n), "nothing left sounding after stop (the held note included)");
     }
     pthread_mutex_unlock(&g_mx);
+
+    /* Rewinds -- a tempo change, a re-route, panic -- take back what is queued
+     * and lay it down again. The clock must come through them with no pulse
+     * lost and none doubled: a synced arpeggiator counts them, and one off
+     * stays off until the next start. Hundreds of rewinds, each a chance to
+     * land on a clock's own tick. */
+    printf("the clock through rewinds\n");
+    {
+        int from, to, nclk = 0, lost = 0, twice = 0, rewinds = 0;
+        double last = -1, worst_lo = 1, worst_hi = 0;
+        pthread_mutex_lock(&g_mx); from = g_nev; pthread_mutex_unlock(&g_mx);
+        trk_play(e, TRK_PLAY_PATTERN, 0, 0);
+        t0 = now_s();
+        while (now_s() - t0 < 3.0) {
+            trk_set_bpm(e, 120);                  /* the same tempo: only the rewind */
+            rewinds++;
+            usleep(1500);
+        }
+        trk_stop(e);
+        usleep(200000);
+        pthread_mutex_lock(&g_mx);
+        to = g_nev;
+        for (i = from; i < to; i++) {
+            const rec *x = &g_ev[i];
+            double gap;
+            if (x->rx != 0 || x->type != SND_SEQ_EVENT_CLOCK) continue;
+            nclk++;
+            if (last >= 0) {
+                gap = x->t - last;                /* 20.8 ms at 120 bpm */
+                if (gap < 0.008) twice++;
+                if (gap > 0.034) lost++;
+                if (gap < worst_lo) worst_lo = gap;
+                if (gap > worst_hi) worst_hi = gap;
+            }
+            last = x->t;
+        }
+        pthread_mutex_unlock(&g_mx);
+        printf("  %d rewinds, %d clocks, gaps %.1f..%.1f ms, %d doubled, %d lost\n",
+               rewinds, nclk, worst_lo * 1000, worst_hi * 1000, twice, lost);
+        check(nclk > 130, "the clock ran through the rewinds");
+        check(twice == 0 && lost == 0, "no clock pulse lost or doubled by a rewind");
+    }
+
+    /* A counted play, as Rec's "times through" uses it: pattern 0 (2 s) twice,
+     * then nothing more, and the note track 3 holds let go at the end -- with
+     * rewinds on the way, which must keep the count. */
+    printf("a counted play: the pattern twice\n");
+    {
+        int from, to, ons = 0, maxpass = 0, ended = 0, held_off = 0, late_on = 0;
+        double t_end = 0, start, last_on = -1;
+        trk_poll_state ps;
+        pthread_mutex_lock(&g_mx); from = g_nev; pthread_mutex_unlock(&g_mx);
+        trk_play_passes(e, TRK_PLAY_PATTERN, 0, 0, 2);
+        start = now_s();
+        while (now_s() - start < 6.0) {
+            usleep(10000);
+            if (now_s() - start > 1.0 && now_s() - start < 3.5) trk_set_bpm(e, 120);   /* rewinds */
+            trk_poll(e, &ps);
+            if (ps.pass > maxpass) maxpass = ps.pass;
+            if (ps.ended) { ended = 1; t_end = now_s() - start; break; }
+        }
+        check(ps.passes == 2, "the poll reports the count asked for");
+        usleep(300000);                                  /* still playing: ended, not stopped */
+        trk_poll(e, &ps);
+        check(ps.playing && ps.ended, "ended stays on, and playing, until a stop");
+        pthread_mutex_lock(&g_mx);
+        to = g_nev;
+        for (i = from; i < to; i++) {
+            const rec *x = &g_ev[i];
+            if (x->rx == 0 && x->ch == 0 && x->note == 60 && is_on(x)) {
+                /* A rewind on a row's own tick plays it again, by design (see
+                 * rewind_locked): one beat, however many times it came. */
+                if (last_on < 0 || x->t - last_on > 0.05) ons++;
+                last_on = x->t;
+                if (x->t - start > 4.05) late_on = 1;
+            }
+            if (x->rx == 1 && x->note == 62 && is_off(x)) held_off = 1;
+        }
+        pthread_mutex_unlock(&g_mx);
+        trk_stop(e);
+        usleep(100000);
+        printf("  ended after %.2f s (2 x 2 s), %d beats on track 1, highest pass %d\n", t_end, ons, maxpass);
+        check(ended && t_end > 3.9 && t_end < 4.3, "it ends after the second time through");
+        check(ons == 8 && !late_on, "two passes' beats, none after the end");
+        check(maxpass == 2, "the pass sounding counts 1 then 2");
+        check(held_off, "the note a track held is let go at the end, before any stop");
+        check(all_released(from, to), "nothing left sounding at the end");
+        trk_play(e, TRK_PLAY_PATTERN, 0, 0);
+        usleep(50000);
+        trk_poll(e, &ps);
+        check(ps.passes == 0 && !ps.ended, "a plain play after it is endless again");
+        trk_stop(e);
+        usleep(100000);
+    }
 
     printf("preview and panic\n");
     pthread_mutex_lock(&g_mx); mark = g_nev; pthread_mutex_unlock(&g_mx);
@@ -1724,6 +1818,23 @@ int main(void)
           check(!any, "a key struck during the count-in was not written"); }
         trk_undo(e);
 
+        /* The count-in's clicks survive a rewind -- a tempo change, panic or a
+         * re-route during it -- though they come before every row the rewind
+         * lays down again. */
+        o.metronome = 1; trk_record_set(e, &o);
+        trk_record_start(e, TRK_PLAY_PATTERN, 0, 0);          /* still 240 bpm: four clicks over 1 s */
+        {
+            int before = 0, after = 0;
+            trk_sample_stats(e, &before, NULL, NULL);
+            trk_set_bpm(e, 240);                              /* the same tempo: only the rewind */
+            trk_sample_stats(e, &after, NULL, NULL);
+            printf("  count-in clicks pending: %d before a rewind, %d after\n", before, after);
+            check(before >= 3 && after >= before - 1, "the count-in's clicks survive a rewind");
+        }
+        trk_stop(e);
+        trk_undo(e);
+        o.metronome = 0; trk_record_set(e, &o);
+
         /* Options out of range are clamped. */
         o.count_in = 99; o.offset_ms = -999; trk_record_set(e, &o);
         trk_record_get(e, &o);
@@ -1975,6 +2086,28 @@ int main(void)
         trk_key(e, &ed, TRK_K_TRANSPOSE_OCT_UP);
         check(s->pattern[0].cell[0][0].note == 127, "transpose stops at G-9");
 
+        /* A note below C-0 (a keyboard or a take can put one there) is never
+         * moved the wrong way by the C-0 clamp. */
+        s->pattern[0].cell[0][0].note = 5;
+        trk_key(e, &ed, TRK_K_TRANSPOSE_DOWN);
+        check(s->pattern[0].cell[0][0].note == 4, "a note below C-0 transposes down, not up to C-0");
+        trk_key(e, &ed, TRK_K_TRANSPOSE_UP); trk_key(e, &ed, TRK_K_TRANSPOSE_UP);
+        check(s->pattern[0].cell[0][0].note == 6, "and up a semitone, not to C-0");
+        trk_key(e, &ed, TRK_K_TRANSPOSE_OCT_DOWN);
+        check(s->pattern[0].cell[0][0].note == 0, "an octave down stops at MIDI 0");
+        s->pattern[0].cell[0][0].note = 13;
+        trk_key(e, &ed, TRK_K_TRANSPOSE_OCT_DOWN);
+        check(s->pattern[0].cell[0][0].note == 12, "a note from C-0 up still stops at C-0");
+        {   /* the octave move of a track takes the same rule */
+            const int oct = s->track[0].octave > 0 ? s->track[0].octave : 1;
+            trk_track_set_octave(e, 0, oct);
+            s->pattern[0].cell[0][0].note = 7;
+            trk_track_set_octave(e, 0, oct - 1);
+            check(s->pattern[0].cell[0][0].note == 0, "an octave move takes a note below C-0 down, not up");
+            trk_track_set_octave(e, 0, oct);
+        }
+        s->pattern[0].cell[0][0].note = 60;
+
         /* Mute, solo, unmute. */
         ed.track = 2;
         trk_key(e, &ed, TRK_K_MUTE_TRACK);
@@ -2012,6 +2145,19 @@ int main(void)
         trk_key(e, &ed, TRK_K_UNDO);
         trk_key(e, &ed, TRK_K_PASTE);
         check(s->pattern[0].cell[0][0].note == TRK_EMPTY, "plain paste replaces the whole cell");
+
+        /* A cursor left past the pattern's end (the pattern was shortened
+         * under it) pastes on the last row, as a key there would. */
+        trk_key(e, &ed, TRK_K_UNDO);
+        ed.sel = 0; ed.row = 40; ed.track = 0;                   /* the pattern has 16 rows */
+        {
+            int r0, t0, r1, t1, got = trk_paste(e, &ed);
+            check(got == 1 && s->pattern[0].cell[15][0].vel == 0x20 && ed.row == 15,
+                  "paste with the cursor past the end lands on the last row");
+            check(trk_selection(&ed, &r0, &t0, &r1, &t1) && r0 == 15 && r1 == 15 && t0 == 0 && t1 == 0,
+                  "and selects what it put down, the right way round");
+        }
+        trk_key(e, &ed, TRK_K_UNDO);
 
         /* Selecting a page at a time. */
         ed.sel = 0; ed.row = 0; ed.track = 0;

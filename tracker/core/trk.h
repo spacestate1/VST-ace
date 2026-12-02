@@ -279,6 +279,15 @@ enum { TRK_PLAY_PATTERN = 0, TRK_PLAY_SONG = 1 };
  * order[] of it) for TRK_PLAY_SONG; for TRK_PLAY_PATTERN `order` is the
  * pattern number itself, looped. */
 void trk_play(trk_engine *e, int mode, int order, int row);
+/* As trk_play, ending after `passes` times through -- the pattern looped that
+ * often, or the song played to its end and round again -- or endless, as
+ * trk_play, for 0. Nothing is laid down after the last pass, and every note a
+ * track holds is let go where the next row would have been; trk_poll's
+ * `ended` then turns on once that point has sounded. Playing goes on (the
+ * clock runs, sample hits ring out) until trk_stop: a recording takes the
+ * tail it wants first. A tempo change or a re-route meanwhile keeps the
+ * count. */
+void trk_play_passes(trk_engine *e, int mode, int order, int row, int passes);
 void trk_stop(trk_engine *e);                    /* and release every note */
 int  trk_playing(trk_engine *e);
 /* What is sounding now -- not what has been scheduled ahead. -1s when
@@ -293,6 +302,9 @@ void trk_levels(trk_engine *e, float out[TRK_TRACKS]);
 typedef struct {
     int      order, pattern, row;       /* the row sounding, or -1 */
     int      playing, recording;        /* recording: 0, 1, or 2 for the count-in */
+    int      pass;                      /* the time through sounding, from 1; -1 stopped */
+    int      passes;                    /* trk_play_passes' count, 0 for endless */
+    int      ended;                     /* a counted play's last pass has sounded */
     float    level[TRK_TRACKS];
     unsigned xruns;
     int      quiet;                     /* idle, and the meters have died away */
@@ -512,9 +524,9 @@ void trk_undo_clear(trk_engine *e);
 int  trk_key_note(int key, int octave);
 
 /* A track's octave, 0..9 (clamped). Changing it moves the track's existing
- * notes with it, in every pattern, clamping at C-0 (12) and G-9 (127), so
- * what was typed keeps sounding as it did. Returns the notes moved, -1 on
- * a bad track. A track playing a sample set is left alone: its notes are
+ * notes with it, in every pattern, clamping at C-0 (12) and G-9 (127) -- a
+ * note already below C-0 at MIDI 0 -- so what was typed keeps sounding as it
+ * did. Returns the notes moved, -1 on a bad track. A track playing a sample set is left alone: its notes are
  * the pads, and an octave move would only put them on other samples. */
 int  trk_track_set_octave(trk_engine *e, int track, int octave);
 

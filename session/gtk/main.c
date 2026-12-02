@@ -95,6 +95,10 @@ typedef struct {
     GtkWidget    *tablabel;    /* its name on the tab */
     int           sink_id;     /* the tracker's handle for it, or -1 */
     char          sink_name[TRK_DEST_LEN];
+    /* The name the song gave a tab reopen_song_synths opened under another
+     * ("Paralogy 2": a tab of another Paralogy file still held "Paralogy"),
+     * given back by restore_song_sink_names. "" for none. */
+    char          song_name[TRK_DEST_LEN];
     unsigned char held[128];   /* computer keys down, released on switch away */
     _Atomic unsigned long callbacks;   /* blocks rendered, for the smoke drive */
     int           dead_marked; /* the tab already says (stopped) */
@@ -972,8 +976,9 @@ static void mix_saved(GObject *src, GAsyncResult *res, gpointer u)
     g_free(file);
 }
 
-/* Ends the take. `ask`: offer to move it -- not on quit, where it stays in renders/. */
-static void mix_finish(int ask)
+/* Ends the take. `ask`: offer to move it -- not on quit, where it stays in renders/.
+ * What was written is said on the status line, and copied to out when given. */
+static void mix_finish(int ask, char *out, size_t n)
 {
     char file[4096], msg[4400];
     double secs;
@@ -991,6 +996,7 @@ static void mix_finish(int ask)
         snprintf(msg + strlen(msg), sizeof msg - strlen(msg), "  (a write failed -- the disk is full? the file is incomplete)");
     status(msg);
     fprintf(stderr, "studiogtk: %s\n", msg);
+    if (out && n) snprintf(out, n, "%s", msg);
     if (ask && g_win) {
         GtkFileDialog *d = gtk_file_dialog_new();
         char *base = g_path_get_basename(file), *abs = g_canonicalize_filename(file, NULL), *dir;
@@ -1021,9 +1027,36 @@ static void act_record_mix(GSimpleAction *a, GVariant *v, gpointer u)
         strftime(path, sizeof path, "renders/mix-%Y%m%d-%H%M%S.wav", &tmv);
         mix_begin(path);              /* sets the state itself, and leaves it off on a failure */
     } else {
-        mix_finish(1);
+        mix_finish(1, NULL, 0);
     }
 }
+
+/* The tracker's Rec: the studio mix (every synth tab and the sample tracks)
+ * into the file it names, through the same take as File > Record studio mix --
+ * whose menu state and timer show it too. */
+static int tracker_rec_start(void *ud, const char *path, char *why, size_t n)
+{
+    (void)ud;
+    if (mixbus_active()) {
+        snprintf(why, n, "the studio mix is already being recorded (File > Record studio mix)");
+        return -1;
+    }
+    if (mix_begin(path)) {
+        snprintf(why, n, "the file could not be opened for writing");
+        return -1;
+    }
+    return 0;
+}
+
+static void tracker_rec_stop(void *ud, char *msg, size_t n) { (void)ud; mix_finish(0, msg, n); }
+
+static double tracker_rec_seconds(void *ud)
+{
+    (void)ud;
+    return mixbus_active() ? (double)mixbus_frames() / 48000.0 : -1.0;
+}
+
+static const trk_view_recorder g_tracker_rec = { tracker_rec_start, tracker_rec_stop, tracker_rec_seconds };
 
 /* ------------------------------------------------------- effect input --
  *
@@ -1894,11 +1927,38 @@ static void close_synths_not_in_song(void)
             close_synth_tab(&g_tabs[t]);
 }
 
+/* Once close_synths_not_in_song has closed what the song does not use, the
+ * name a reopened tab was kept from is usually free again: it goes back to the
+ * song's, so the song reads as it was saved -- not as changed, and not saved
+ * next time under a name with a number it did not have. */
+static void restore_song_sink_names(void)
+{
+    int t, o;
+    for (t = 0; t < MAXTABS; t++) {
+        synctab *tab = &g_tabs[t];
+        int taken = 0;
+        if (!tab->used || !tab->song_name[0] || tab->sink_id < 0 ||
+            !strcmp(tab->sink_name, tab->song_name)) continue;
+        for (o = 0; o < MAXTABS; o++)
+            if (o != t && g_tabs[o].used && g_tabs[o].sink_id >= 0 &&
+                !strcmp(g_tabs[o].sink_name, tab->song_name)) taken = 1;
+        if (taken) continue;
+        if (g_trk) {
+            trk_sink_rename(g_trk, tab->sink_id, tab->song_name);
+            trk_sink_name(g_trk, tab->sink_id, tab->sink_name, sizeof tab->sink_name);
+        } else {
+            snprintf(tab->sink_name, sizeof tab->sink_name, "%s", tab->song_name);
+        }
+    }
+    for (t = 0; t < MAXTABS; t++) g_tabs[t].song_name[0] = 0;
+}
+
 static void song_opened_cb(void *ud)
 {
     (void)ud;
     reopen_song_synths();
     close_synths_not_in_song();
+    restore_song_sink_names();
     if (g_tracker && trk_view_path(g_tracker)[0]) {
         restore_song_sounds(trk_view_path(g_tracker));
         remember("song", trk_view_path(g_tracker));      /* the tracker's own Open button too */
@@ -1946,6 +2006,7 @@ static int open_tracker_tab(void)
     trk_view_set_sinks(g_tracker, &g_sink_api, NULL);
     trk_view_set_song_opened(g_tracker, song_opened_cb, NULL);
     trk_view_set_song_saved(g_tracker, song_saved_cb, NULL);
+    trk_view_set_recorder(g_tracker, &g_tracker_rec, NULL);
     trk_view_reset(g_tracker);
     gtk_notebook_append_page(GTK_NOTEBOOK(g_notebook), g_tracker_page,
                              tab_title_widget("tracker", g_tracker_page, NULL));
@@ -1967,6 +2028,7 @@ static void tracker_close_ok(void *ud)
 {
     int t;
     (void)ud;
+    trk_view_end_render(g_tracker);     /* a Rec still running is finished, not left recording */
     trk_stop(g_trk);                    /* done with the engine: playback stops */
     gtk_notebook_remove_page(GTK_NOTEBOOK(g_notebook),
         gtk_notebook_page_num(GTK_NOTEBOOK(g_notebook), g_tracker_page));
@@ -2298,6 +2360,46 @@ static void sink_base_name(const char *name, char *out, size_t n)
     if (l < end && l > 1 && name[l - 1] == ' ') out[l - 1] = 0;
 }
 
+/* Whether two plug-in paths are the same plug-in file, as restore_song_sounds
+ * judges it: by file name, so a song moved with its plug-ins still matches. */
+static int same_plugin_file(const char *a, const char *b)
+{
+    char *x = g_path_get_basename(a ? a : ""), *y = g_path_get_basename(b ? b : "");
+    const int same = !g_ascii_strcasecmp(x, y);
+    g_free(x); g_free(y);
+    return same;
+}
+
+/* The plug-in file the song's .sounds saved for sink name `name`, into out:
+ * the exact file, where a name alone ("Paralogy") can mean several --
+ * paralogy.dll, paralogy64.dll, paralogy.vst3 -- and a patch saved from one
+ * is refused by the others. 1, or 0 when none is saved or it is gone. */
+static int saved_song_plugin(const sess_file *s, const char *name, char *out, size_t n)
+{
+    int i;
+    if (!s) return 0;
+    for (i = 0; i < s->nroutes; i++) {
+        const sess_route *r = &s->routes[i];
+        const char *p;
+        if (r->synth < 0 || r->synth >= s->nsynths || !r->sink || strcmp(r->sink, name)) continue;
+        p = s->synths[r->synth].plugin;
+        if (p && *p && g_file_test(p, G_FILE_TEST_EXISTS)) {
+            snprintf(out, n, "%s", p);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Whether one of the first n names was already given sink `id`. */
+static int claimed_id(const int *ids, int n, int id)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (ids[i] == id) return 1;
+    return 0;
+}
+
 /* The song is loaded and its tracks name the synths they were playing. Bring
  * those synths back: one a tab still has by exactly that name is reused, the
  * rest are resolved, loaded in a tab each, and every track that named one is
@@ -2311,6 +2413,7 @@ static void reopen_song_synths(void)
     char missing[TRK_TRACKS * TRK_DEST_LEN] = "";
     char msg[4200];
     int  nnames = 0, reopened = 0, t, i;
+    sess_file *sounds = NULL;              /* the song's .sounds: which file each synth was */
 
     if (!g_trk) return;
     trk_lock(g_trk);
@@ -2324,31 +2427,46 @@ static void reopen_song_synths(void)
     }
     trk_unlock(g_trk);
     if (!nnames) return;      /* nothing sink-routed: nothing to do or to say */
+    if (g_tracker && trk_view_path(g_tracker)[0]) {
+        char err[512], *in = g_strconcat(trk_view_path(g_tracker), ".sounds", NULL);
+        sounds = sess_read(in, err, sizeof err);
+        g_free(in);
+    }
 
     for (i = 0; i < nnames; i++) {
-        char base[TRK_DEST_LEN], path[1024];
+        char base[TRK_DEST_LEN], path[1024], want[1024];
         synctab *tab = NULL;
+        const int have_want = saved_song_plugin(sounds, names[i], want, sizeof want);
 
         ids[i] = -1;
         /* A tab already playing under exactly this name is the one the song
          * meant -- no second instance of it is opened. Case is given the
          * benefit of the doubt before a second one is, as the Qt shell's
          * resolver does with its tab titles. */
+        /* ... unless it holds a different file of the plug-in than the
+         * song's sound was saved from: then the song gets a tab of its own
+         * file. */
+        /* Nor is a tab this pass already gave another of the song's names:
+         * one opened for "Paralogy" may have been named "Paralogy 2", and the
+         * song's own "Paralogy 2" is a second synth, not the same one. */
         for (t = 0; t < MAXTABS; t++)
-            if (g_tabs[t].used && g_tabs[t].sink_id >= 0 &&
-                !strcmp(g_tabs[t].sink_name, names[i])) {
+            if (g_tabs[t].used && g_tabs[t].sink_id >= 0 && !claimed_id(ids, i, g_tabs[t].sink_id) &&
+                !strcmp(g_tabs[t].sink_name, names[i]) &&
+                (!have_want || same_plugin_file(plugview_loaded_path(g_tabs[t].pv), want))) {
                 ids[i] = g_tabs[t].sink_id;
                 break;
             }
         for (t = 0; ids[i] < 0 && t < MAXTABS; t++)
-            if (g_tabs[t].used && g_tabs[t].sink_id >= 0 &&
-                !g_ascii_strcasecmp(g_tabs[t].sink_name, names[i])) {
+            if (g_tabs[t].used && g_tabs[t].sink_id >= 0 && !claimed_id(ids, i, g_tabs[t].sink_id) &&
+                !g_ascii_strcasecmp(g_tabs[t].sink_name, names[i]) &&
+                (!have_want || same_plugin_file(plugview_loaded_path(g_tabs[t].pv), want))) {
                 ids[i] = g_tabs[t].sink_id;
                 break;
             }
         if (ids[i] < 0) {
             sink_base_name(names[i], base, sizeof base);
-            if (find_plugin_path(base, path, sizeof path) &&
+            if (have_want) snprintf(path, sizeof path, "%s", want);
+            if ((have_want || find_plugin_path(base, path, sizeof path)) &&
                 (tab = add_synth_tab()) &&
                 load_busy(tab->pv, path)) {
                 /* The load named the tab's sink after the plug-in
@@ -2358,8 +2476,12 @@ static void reopen_song_synths(void)
                  * resolution would capture an older tab's sink; a tab that
                  * matches neither way resolved to the wrong plug-in and does
                  * not stay. */
-                if (!strcmp(tab->sink_name, names[i]) || !strcmp(tab->sink_name, base)) {
+                if (have_want || !strcmp(tab->sink_name, names[i]) || !strcmp(tab->sink_name, base)) {
+                    /* The song's own file was loaded: this tab is the synth,
+                     * whatever name the uniquifier gave it. */
                     ids[i] = tab->sink_id;
+                    if (strcmp(tab->sink_name, names[i]))
+                        snprintf(tab->song_name, sizeof tab->song_name, "%s", names[i]);
                 } else {
                     for (t = 0; t < MAXTABS; t++)
                         if (g_tabs[t].used && g_tabs[t].sink_id >= 0 &&
@@ -2377,6 +2499,8 @@ static void reopen_song_synths(void)
             }
         }
     }
+
+    if (sounds) sess_free(sounds);
 
     /* Only now, with every tab that is coming made: each track that named a
      * synth is routed to its sink. The names without an id keep what the
@@ -2565,6 +2689,7 @@ static void save_song_sounds(const char *song)
     sess_file s;
     char err[512], *out;
     int synth_sink[MAXTABS], t, i;
+    char unread[512] = "";                   /* synths whose sound could not be captured */
 
     if (!g_trk) return;
     memset(&s, 0, sizeof s);
@@ -2586,8 +2711,13 @@ static void save_song_sounds(const char *song)
             sy = &s.synths[at = s.nsynths++];
             sy->plugin = g_canonicalize_filename(plugview_loaded_path(tab->pv), NULL);
             sy->patch = plugview_capture_patch(tab->pv);
-            free(tab->saved_sound);
-            tab->saved_sound = sy->patch ? strdup(sy->patch) : NULL;
+            if (sy->patch) {
+                free(tab->saved_sound);
+                tab->saved_sound = strdup(sy->patch);
+            } else {
+                snprintf(unread + strlen(unread), sizeof unread - strlen(unread), "%s%s",
+                         unread[0] ? ", " : "", tab->sink_name);
+            }
         }
         trk_sink_name(g_trk, id, nm, sizeof nm);
         if (!(r = realloc(s.routes, (size_t)(s.nroutes + 1) * sizeof *r))) break;
@@ -2604,6 +2734,12 @@ static void save_song_sounds(const char *song)
     } else if (sess_write(out, &s, err, sizeof err)) {
         char msg[700];
         snprintf(msg, sizeof msg, "song saved, but not the synths' sounds: %s", err);
+        status(msg);
+    } else if (unread[0]) {
+        /* The song and the other synths are saved; these open next time at
+         * their default sound, which is worth knowing now, not then. */
+        char msg[700];
+        snprintf(msg, sizeof msg, "song saved, but these synths' sounds could not be read: %s", unread);
         status(msg);
     }
     g_free(out);
@@ -2628,11 +2764,28 @@ static void restore_song_sounds(const char *song)
     if (!s) return;                          /* no sounds saved with it */
     for (i = 0; i < s->nroutes; i++) {
         const sess_route *r = &s->routes[i];
+        int found = -1;
+        const int routed = g_trk ? trk_sink_of(g_trk, r->track) : -1;
         if (r->synth < 0 || r->synth >= s->nsynths || r->synth >= 32 ||
             (done & (1u << r->synth)) || !s->synths[r->synth].patch) continue;
-        for (t = 0; t < MAXTABS; t++) {
-            if (!g_tabs[t].used || g_tabs[t].sink_id < 0 ||
-                strcmp(g_tabs[t].sink_name, r->sink ? r->sink : "")) continue;
+        /* The tab is found through the track that played it -- which
+         * reopen_song_synths has just routed -- and only then by the saved
+         * name: a tab reopened beside another of the same plug-in comes back
+         * as "Name 2", and by name alone the sound would go to the other tab,
+         * or nowhere. */
+        for (t = 0; t < MAXTABS && found < 0; t++)
+            if (g_tabs[t].used && routed >= 0 && g_tabs[t].sink_id == routed) found = t;
+        for (t = 0; t < MAXTABS && found < 0; t++)
+            if (g_tabs[t].used && g_tabs[t].sink_id >= 0 &&
+                !strcmp(g_tabs[t].sink_name, r->sink ? r->sink : "")) found = t;
+        if (found < 0) {
+            snprintf(bad + strlen(bad), sizeof bad - strlen(bad), "%s%s (not open)",
+                     bad[0] ? ", " : "", r->sink ? r->sink : "?");
+            done |= 1u << r->synth;
+            continue;
+        }
+        t = found;
+        do {
             /* A tab of that name that now holds a different plug-in would be
              * handed another instrument's parameters: say so, and leave it. */
             {
@@ -2652,8 +2805,7 @@ static void restore_song_sounds(const char *song)
                 snprintf(bad + strlen(bad), sizeof bad - strlen(bad), "%s%s",
                          bad[0] ? ", " : "", g_tabs[t].sink_name);
             done |= 1u << r->synth;
-            break;
-        }
+        } while (0);
     }
     sess_free(s);
     if (bad[0]) {

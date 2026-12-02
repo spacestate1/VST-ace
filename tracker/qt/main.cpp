@@ -37,6 +37,31 @@ public:
     void showStatus(const QString &msg, int ms) override { statusBar()->showMessage(msg, ms); }
     void requestQuit() override { close(); }
 
+#ifdef TRACKER_UITEST
+    // A stand-in for a studio's recorder: Rec's button and dialog appear, and
+    // what it was asked to do is kept for the checks. No file is written.
+    bool canRecordAudio() override { return true; }
+    bool startAudioRecord(const QString &p, QString *) override
+    {
+        recPath = p;
+        recStarts++;
+        recClock.start();
+        return true;
+    }
+    QString stopAudioRecord() override
+    {
+        recStops++;
+        recSecs = recClock.isValid() ? recClock.elapsed() / 1000.0 : -1;
+        recClock.invalidate();
+        return "wrote " + recPath;
+    }
+    double audioRecordSeconds() override { return recClock.isValid() ? recClock.elapsed() / 1000.0 : -1; }
+    QString recPath;
+    int recStarts = 0, recStops = 0;
+    double recSecs = 0;
+    QElapsedTimer recClock;
+#endif
+
 protected:
     void closeEvent(QCloseEvent *ev) override
     {
@@ -249,6 +274,62 @@ int uitest(trk_engine *e, TrackerWindow &w, const QString &outdir)
         press(v, Qt::Key_F8);
         wait(100);
         check(trk_recording(e) == 0 && !trk_playing(e), "Stop ends it");
+    }
+    {   // Rec: the dialog asks what, how long and where; a counted recording ends
+        // by itself, after its ring-out; one until Stop ends on Stop.
+        QPushButton *rec = nullptr;
+        for (QPushButton *b : tw->findChildren<QPushButton *>())
+            if (b->text() == "● Rec") rec = b;
+        check(rec && !rec->isHidden(), "a window with a recorder shows Rec");
+        const QString wav = outdir + "/rec.wav";
+        QString suggested;
+        int listed = -1, pat = -1;
+        QTimer::singleShot(300, [&] {
+            auto *d = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!d) return;
+            QRadioButton *one = nullptr;
+            for (QRadioButton *r : d->findChildren<QRadioButton *>())
+                if (r->text() == "One part:") one = r;
+            auto *parts = d->findChild<QComboBox *>();
+            auto *passes = d->findChild<QSpinBox *>();
+            auto *tail = d->findChild<QDoubleSpinBox *>();
+            auto *path = d->findChild<QLineEdit *>();
+            if (!one || !parts || !passes || !tail || !path) { d->reject(); return; }
+            listed = parts->count();
+            one->setChecked(true);
+            d->grab().save(outdir + "/rec-dialog.png");
+            pat = parts->currentData().toInt();
+            suggested = path->text();
+            passes->setValue(2);
+            tail->setValue(0.5);
+            path->setText(wav);
+            for (QPushButton *b : d->findChildren<QPushButton *>())
+                if (b->text() == "● Record") b->click();
+        });
+        if (rec) rec->click();                  // the dialog runs until the lambda clicks Record
+        check(listed == trk_song_of(e)->norder, "the dialog lists every part of the song");
+        check(suggested.endsWith(".wav") && suggested.contains("-"),
+              "it suggests a WAV named after the song and the part");
+        check(tw->rendering() && w.recStarts == 1 && w.recPath == wav, "Record starts recording to the path chosen");
+        double want = -1;
+        if (pat >= 0) {
+            const trk_song *s = trk_song_of(e);
+            want = 2 * s->pattern[pat].rows * 60.0 / (s->bpm * (s->lpb > 0 ? s->lpb : 4)) + 0.5;
+        }
+        QElapsedTimer t;
+        t.start();
+        while (tw->rendering() && t.elapsed() < 30000) wait(20);
+        std::printf("  the part twice and 0.5 s more: %.2f s, expected %.2f\n", w.recSecs, want);
+        check(!tw->rendering() && w.recStops == 1 && !trk_playing(e), "it ends by itself, and stops the song");
+        check(want > 0 && std::fabs(w.recSecs - want) < 0.35, "after two times through and the ring-out");
+        check(rec && rec->text() == "● Rec", "and Rec says so");
+
+        tw->startRender(-1, 0, 2.0, wav);       // the song, until Stop
+        wait(400);
+        check(tw->rendering() && trk_playing(e), "until Stop: it plays on");
+        press(v, Qt::Key_F8);
+        wait(300);
+        check(!tw->rendering() && w.recStops == 2, "and Stop ends the recording at once");
     }
     {   // Space is edit mode now: it toggles, and with it off the note keys only play.
         const int was = ed->edit;

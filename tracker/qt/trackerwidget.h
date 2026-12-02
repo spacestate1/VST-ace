@@ -49,6 +49,11 @@
 #include <QHeaderView>
 #include <QTableWidget>
 #include <QDoubleSpinBox>
+#include <QButtonGroup>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QRadioButton>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -1338,6 +1343,22 @@ public:
     // A song was just written to `path`. A shell with synth tabs saves the
     // sounds the tracks' synths are on beside it.
     virtual void songSaved(const QString &path) { (void)path; }
+    // Rec: the shell's whole mix, written to a WAV while the song or a part
+    // plays. The standalone tracker hears none of what its MIDI tracks play,
+    // so it has no recorder and shows no Rec button.
+    virtual bool canRecordAudio() { return false; }
+    // Begin writing to `path`; false, with the reason, when it cannot.
+    virtual bool startAudioRecord(const QString &path, QString *why)
+    {
+        (void)path;
+        if (why) *why = "this window cannot record audio";
+        return false;
+    }
+    // End it. The message says what was written ("wrote x.wav -- 12.5 s").
+    virtual QString stopAudioRecord() { return {}; }
+    // Seconds written so far; below 0 when nothing is recording -- also when
+    // the shell's own recording was stopped from elsewhere.
+    virtual double audioRecordSeconds() { return -1; }
 };
 
 // ------------------------------------------------------------- the widget --
@@ -1394,11 +1415,15 @@ public:
         auto *playPat = new QPushButton("▶ Pattern");
         auto *stop = new QPushButton("■ Stop");
         auto *panic = new QPushButton("Panic");
-        recBtn_ = new QPushButton("● Rec");
-        auto *recOpt = new QPushButton("Rec…");
-        recBtn_->setToolTip("Record: play, and write the notes you play into the pattern, on the cursor's "
-                            "track (F7)");
-        recOpt->setToolTip("Recording options: count-in, metronome, quantizing, MIDI input");
+        audioBtn_ = new QPushButton("● Rec");
+        audioBtn_->setToolTip("Record the song, or one part, to a WAV file: everything the studio plays");
+        audioBtn_->setFocusPolicy(Qt::NoFocus);
+        audioBtn_->setVisible(host_->canRecordAudio());
+        recBtn_ = new QPushButton("● Take");
+        auto *recOpt = new QPushButton("Take…");
+        recBtn_->setToolTip("Record a take: play, and write the notes you play into the pattern, on the "
+                            "cursor's track (F7)");
+        recOpt->setToolTip("Take options: count-in, metronome, quantizing, MIDI input");
         recBtn_->setFocusPolicy(Qt::NoFocus);
         recOpt->setFocusPolicy(Qt::NoFocus);
         playSong->setToolTip("Play the song from the order entry holding this pattern (F5)");
@@ -1429,7 +1454,7 @@ public:
         edit_->setToolTip("Keys write into the pattern. Off, note keys only play, to try "
                           "them out -- ` (backtick) turns it on and off");
         edit_->setFocusPolicy(Qt::NoFocus);
-        for (QWidget *w : std::initializer_list<QWidget *>{ playSong, playPat, stop, panic, recBtn_, recOpt, bpm_, lpb_,
+        for (QWidget *w : std::initializer_list<QWidget *>{ playSong, playPat, stop, panic, audioBtn_, recBtn_, recOpt, bpm_, lpb_,
                                                            pattern_, step_, follow_,
                                                            edit_ })
             bar->addWidget(w);
@@ -1630,6 +1655,12 @@ public:
         connect(panic, &QPushButton::clicked, this, [this] { trk_panic(e_); view_->setFocus(); });
         connect(recBtn_, &QPushButton::clicked, this, [this] { key(TRK_K_RECORD); showRec(); });
         connect(recOpt, &QPushButton::clicked, this, [this] { showRecOptions(); });
+        connect(audioBtn_, &QPushButton::clicked, this, [this] {
+            if (render_.on) { trk_stop(e_); finishRender("stopped"); }
+            else showRenderDialog();
+        });
+        renderTick_ = new QTimer(this);
+        connect(renderTick_, &QTimer::timeout, this, &TrackerWidget::tickRender);
         connect(bpm_, &QDoubleSpinBox::valueChanged, this, [this](double b) {
             if (loading_) return;
             trk_set_bpm(e_, b);
@@ -2501,11 +2532,230 @@ private:
     {
         if (rs == recShown_) return;
         recShown_ = rs;
-        recBtn_->setText(rs == 2 ? "● Count-in…" : rs ? "● Recording" : "● Rec");
+        recBtn_->setText(rs == 2 ? "● Count-in…" : rs ? "● Taking" : "● Take");
         recBtn_->setStyleSheet(rs ? "QPushButton { background: #c0392b; color: white; }" : "");
         if (rs == 1) host_->showStatus("recording -- play the keys; F7 or Stop ends the take", 6000);
     }
 
+    // ---- Rec: the song or a part, to a WAV ----
+
+    // A name for a file, from a song's or a part's: what a file system takes.
+    static QString fileSafe(QString n)
+    {
+        n = n.trimmed();
+        for (QChar &c : n)
+            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' ||
+                c == '<' || c == '>' || c == '|' || c.isSpace()) c = '-';
+        return n;
+    }
+
+    // Asks what to record -- the song, or one of its parts; how many times
+    // through, or until Stop; and where the WAV goes -- then records it.
+public:
+    void showRenderDialog()
+    {
+        if (render_.on || !host_->canRecordAudio()) return;
+        QDialog d(this);
+        d.setWindowTitle("Record to a WAV file");
+        auto *form = new QFormLayout(&d);
+
+        auto *song = new QRadioButton("The whole song");
+        auto *part = new QRadioButton("One part:");
+        auto *partBox = new QComboBox;
+        trk_lock(e_);
+        {
+            const trk_song *s = trk_song_of(e_);
+            for (int i = 0; i < s->norder; i++) {
+                char lbl[TRK_NAME_LEN + 8];
+                trk_part_label(s, s->order[i], lbl);
+                partBox->addItem(QString("%1  %2").arg(i + 1).arg(QString::fromUtf8(lbl)), s->order[i]);
+            }
+        }
+        trk_unlock(e_);
+        partBox->setCurrentIndex(std::clamp(partAt_, 0, std::max(0, partBox->count() - 1)));
+        (renderPart_ ? part : song)->setChecked(true);
+        auto *what = new QButtonGroup(&d);
+        what->addButton(song);
+        what->addButton(part);
+        auto *partRow = new QHBoxLayout;
+        partRow->addWidget(part);
+        partRow->addWidget(partBox, 1);
+        auto *whatCol = new QVBoxLayout;
+        whatCol->addWidget(song);
+        whatCol->addLayout(partRow);
+        form->addRow("Record", whatCol);
+
+        auto *counted = new QRadioButton("Times through:");
+        auto *untilStop = new QRadioButton("Until I press Stop");
+        auto *passes = new QSpinBox;
+        passes->setRange(1, 999);
+        passes->setValue(renderPasses_);
+        passes->setToolTip("How many times the song, or the part, plays before the recording ends");
+        (renderUntilStop_ ? untilStop : counted)->setChecked(true);
+        auto *len = new QButtonGroup(&d);
+        len->addButton(counted);
+        len->addButton(untilStop);
+        auto *countRow = new QHBoxLayout;
+        countRow->addWidget(counted);
+        countRow->addWidget(passes);
+        countRow->addStretch(1);
+        auto *lenCol = new QVBoxLayout;
+        lenCol->addLayout(countRow);
+        lenCol->addWidget(untilStop);
+        form->addRow("Length", lenCol);
+
+        auto *tail = new QDoubleSpinBox;
+        tail->setRange(0, 30);
+        tail->setDecimals(1);
+        tail->setSingleStep(0.5);
+        tail->setSuffix(" s");
+        tail->setValue(renderTail_);
+        tail->setMaximumWidth(110);
+        tail->setToolTip("After the last time through, keep recording this long, so releases and "
+                         "echoes ring out instead of being cut off");
+        form->addRow("Ring out after the end", tail);
+
+        auto *path = new QLineEdit;
+        path->setMinimumWidth(360);
+        auto *browse = new QPushButton("Browse…");
+        auto *pathRow = new QHBoxLayout;
+        pathRow->addWidget(path, 1);
+        pathRow->addWidget(browse);
+        form->addRow("Save to", pathRow);
+
+        // The file name follows the choice until it is typed or browsed to.
+        bool pathTouched = false;            // typed or browsed: no longer suggested
+        bool pathAsked = false;              // the file dialog asked about replacing it
+        auto suggest = [&] {
+            if (pathTouched) return;
+            QString dir = renderDir_;
+            if (dir.isEmpty() && !path_.isEmpty()) dir = QFileInfo(path_).absolutePath();
+            if (dir.isEmpty()) dir = QDir::homePath();
+            QString base = path_.isEmpty() ? QString("song") : QFileInfo(path_).completeBaseName();
+            if (part->isChecked() && partBox->count()) {
+                const QString lbl = partBox->currentText().section("  ", 1);
+                base += "-" + (lbl.isEmpty() ? QString("part") : lbl);
+            }
+            QSignalBlocker b(path);
+            path->setText(QDir(dir).filePath(fileSafe(base) + ".wav"));
+        };
+        suggest();
+        connect(path, &QLineEdit::textEdited, &d, [&] { pathTouched = true; pathAsked = false; });
+        connect(song, &QRadioButton::toggled, &d, [&] { suggest(); });
+        connect(partBox, &QComboBox::currentIndexChanged, &d, [&](int) {
+            part->setChecked(true);
+            suggest();
+        });
+        connect(passes, &QSpinBox::valueChanged, &d, [&](int) { counted->setChecked(true); });
+        connect(browse, &QPushButton::clicked, &d, [&] {
+            const QString p = QFileDialog::getSaveFileName(&d, "Record to", path->text(),
+                                                           "WAV audio (*.wav);;All files (*)");
+            if (p.isEmpty()) return;
+            pathTouched = pathAsked = true;
+            path->setText(p);
+        });
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        QPushButton *go = buttons->addButton("● Record", QDialogButtonBox::AcceptRole);
+        go->setDefault(true);
+        connect(buttons, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, &d, [&] {
+            QString p = path->text().trimmed();
+            if (p.isEmpty()) { path->setFocus(); return; }
+            if (QFileInfo(p).suffix().isEmpty()) p += ".wav";
+            if (!QFileInfo(QFileInfo(p).absolutePath()).isDir()) {
+                QMessageBox::warning(&d, "Record", "There is no folder " + QFileInfo(p).absolutePath() + ".");
+                return;
+            }
+            // A path the file dialog gave has been asked about already.
+            if (QFileInfo::exists(p) && !pathAsked &&
+                QMessageBox::question(&d, "Record", QFileInfo(p).fileName() + " already exists. Replace it?")
+                    != QMessageBox::Yes)
+                return;
+            path->setText(p);
+            d.accept();
+        });
+        form->addRow(buttons);
+
+        if (d.exec() != QDialog::Accepted) { view_->setFocus(); return; }
+        renderPart_ = part->isChecked();
+        renderUntilStop_ = untilStop->isChecked();
+        renderPasses_ = passes->value();
+        renderTail_ = tail->value();
+        renderDir_ = QFileInfo(path->text()).absolutePath();
+        startRender(renderPart_ ? partBox->currentData().toInt() : -1,
+                    renderUntilStop_ ? 0 : renderPasses_, renderTail_, path->text());
+    }
+
+    // Records `pattern` looped (-1: the song from its start) `passes` times
+    // (0: until Stop) into `path`, ringing out `tail` seconds after the end.
+    bool startRender(int pattern, int passes, double tail, const QString &path)
+    {
+        if (render_.on) return false;
+        trk_stop(e_);                        // the shell's mix starts silent of the last playing
+        QString why;
+        if (!host_->startAudioRecord(path, &why)) {
+            QMessageBox::warning(this, "Record", "Could not record to " + path + ":\n" + why);
+            return false;
+        }
+        render_ = Render();
+        render_.on = true;
+        render_.path = path;
+        render_.passes = passes;
+        render_.tail = tail;
+        if (pattern < 0) trk_play_passes(e_, TRK_PLAY_SONG, 0, 0, passes);
+        else trk_play_passes(e_, TRK_PLAY_PATTERN, pattern, 0, passes);
+        audioBtn_->setStyleSheet("QPushButton { background: #c0392b; color: white; }");
+        renderTick_->start(100);
+        tickRender();
+        view_->setFocus();
+        return true;
+    }
+
+    bool rendering() const { return render_.on; }
+
+private:
+    void tickRender()
+    {
+        if (!render_.on) return;
+        const double secs = host_->audioRecordSeconds();
+        if (secs < 0) { trk_stop(e_); finishRender("stopped from the studio"); return; }
+        trk_poll_state ps;
+        trk_poll(e_, &ps);
+        if (!ps.playing) { finishRender("stopped"); return; }     // Stop, or a play that ended it
+        if (ps.ended) {
+            if (!render_.endClock.isValid()) render_.endClock.start();
+            if (render_.endClock.elapsed() >= qint64(render_.tail * 1000)) {
+                trk_stop(e_);
+                finishRender(QString());
+                return;
+            }
+        }
+        QString t = QString("■ Stop  %1:%2").arg(int(secs) / 60).arg(int(secs) % 60, 2, 10, QChar('0'));
+        if (ps.ended) t += "  ringing out";
+        else if (ps.pass > 0) t += render_.passes ? QString("  %1/%2").arg(ps.pass).arg(render_.passes)
+                                                  : QString("  pass %1").arg(ps.pass);
+        audioBtn_->setText(t);
+    }
+
+    // The recording is over: `why` is empty when it ran its count.
+    void finishRender(const QString &why)
+    {
+        if (!render_.on) return;
+        render_.on = false;
+        renderTick_->stop();
+        const QString msg = host_->stopAudioRecord();
+        audioBtn_->setText("● Rec");
+        audioBtn_->setStyleSheet("");
+        host_->showStatus((msg.isEmpty() ? "recorded " + render_.path : msg) +
+                              (why.isEmpty() ? QString() : "  (" + why + ")"), 0);
+    }
+
+public:
+    // The widget is going: a recording still running is finished, not lost.
+    void endRender() { if (render_.on) { trk_stop(e_); finishRender("the tracker closed"); } }
+
+private:
     // Recording options: each change applies at once.
     void showRecOptions()
     {
@@ -2848,6 +3098,20 @@ private:
     QMenu     *samplesMenu_ = nullptr;
     QPushButton *recBtn_ = nullptr;
     int        recShown_ = 0;
+    // Rec: what is being recorded to a WAV, and the dialog's last choices.
+    struct Render {
+        bool on = false;
+        QString path;
+        int passes = 0;                  // 0: until Stop
+        double tail = 0;
+        QElapsedTimer endClock;          // since the last time through ended
+    } render_;
+    QPushButton *audioBtn_ = nullptr;
+    QTimer    *renderTick_ = nullptr;    // its own: the playback timer rests while the tab is hidden
+    bool       renderPart_ = false, renderUntilStop_ = false;
+    int        renderPasses_ = 1;
+    double     renderTail_ = 2.0;
+    QString    renderDir_;
     QTimer    *tick_ = nullptr;      // the playback timer: 33 ms busy, 100 idle, 250 hidden
     QPointer<QDialog> recDlg_;
     QSpinBox *chan_[TRK_TRACKS];

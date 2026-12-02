@@ -711,11 +711,35 @@ public:
         splitDeclined_.clear();
         reopenSongSynths();
         closeSynthsNotInSong();
+        restoreSongSinkNames();
         restoreSongSounds();
         rememberSongSounds();
         if (tracker_ && !tracker_->songPath().isEmpty())     /* the tracker's own Open too */
             recent_add("song", QFileInfo(tracker_->songPath()).absoluteFilePath().toLocal8Bit().constData());
     }
+    /* The tracker's Rec: the studio mix (every synth tab and the sample
+     * tracks) into the file it names, through the same take as File > Record
+     * studio mix -- the menu's label and the timer beside it show it too. */
+    bool canRecordAudio() override { return true; }
+    bool startAudioRecord(const QString &path, QString *why) override
+    {
+        if (MixBus::instance().active()) {
+            if (why) *why = "the studio mix is already being recorded (File > Record studio mix)";
+            return false;
+        }
+        if (!beginMixRecord(path)) {
+            if (why) *why = "the file could not be opened for writing";
+            return false;
+        }
+        return true;
+    }
+    QString stopAudioRecord() override { return stopMixRecord(false); }
+    double audioRecordSeconds() override
+    {
+        MixBus &mb = MixBus::instance();
+        return mb.active() ? double(mb.frames()) / kSampleRate : -1.0;
+    }
+
     void songSaved(const QString &path) override
     {
         saveSongSounds(path);
@@ -738,6 +762,7 @@ public:
         std::vector<char *> pool;
         auto keep = [&pool](char *p) { pool.push_back(p); return p; };
         QList<HostWidget *> recorded;
+        QStringList unread;                  /* synths whose sound could not be captured */
         for (int t = 0; t < TRK_TRACKS; t++) {
             const int id = trk_sink_of(trkEngine_, t);
             if (id < 0) continue;
@@ -757,9 +782,13 @@ public:
                                              .toLocal8Bit().constData()));
                 sy->patch = nullptr;
                 if (tab->engine()->host()) {
-                    char perr[128];
+                    char perr[128] = "";
                     sy->patch = patch_capture(tab->engine()->host(), sy->plugin, perr, sizeof perr);
-                    savedSound_.insert(tab, QByteArray(sy->patch ? sy->patch : ""));
+                    if (sy->patch) savedSound_.insert(tab, QByteArray(sy->patch));
+                    else unread << QString("%1 (%2)").arg(sinkName,
+                                       perr[0] ? QString::fromLocal8Bit(perr) : QString("no answer"));
+                } else {
+                    unread << QString("%1 (not running)").arg(sinkName);
                 }
                 recorded << tab;
                 at = s.nsynths++;
@@ -781,6 +810,11 @@ public:
         } else if (sess_write(out.constData(), &s, err, sizeof err)) {
             statusBar()->showMessage(QString("song saved, but not the synths' sounds: %1")
                                          .arg(QString::fromLocal8Bit(err)), 0);
+        } else if (!unread.isEmpty()) {
+            /* The song and the other synths are saved; these open next time at
+             * their default sound, which is worth knowing now, not then. */
+            statusBar()->showMessage(QString("song saved, but these synths' sounds could not be read: %1")
+                                         .arg(unread.join(", ")), 0);
         }
         for (char *p : pool) free(p);
         for (int i = 0; i < s.nsynths; i++) free(s.synths[i].patch);
@@ -882,21 +916,37 @@ public:
             const char *patch = s->synths[r.synth].patch;
             if (!patch) continue;
             const QString sink = QString::fromUtf8(r.sink ? r.sink : "");
+            /* The tab is found through the track that played it -- which
+             * reopenSongSynths has just routed -- and only then by the saved
+             * name: a tab reopened beside another of the same plug-in comes
+             * back as "Name 2", and by name alone the sound would go to the
+             * other tab, or nowhere. */
+            const SinkEntry *found = nullptr;
+            const int routed = trk_sink_of(trkEngine_, r.track);
+            for (const SinkEntry &e : sinks_)
+                if (routed >= 0 && e.id == routed) { found = &e; break; }
+            for (const SinkEntry &e : sinks_)
+                if (!found && e.name == sink) { found = &e; break; }
+            if (!found) {
+                trouble << QString("%1 (not open)").arg(sink);
+                done.insert(r.synth);
+                continue;
+            }
             for (const SinkEntry &e : sinks_) {
-                if (e.name != sink) continue;
+                if (&e != found) continue;
                 /* A tab of that name that now holds a different plug-in would be
                  * handed another instrument's parameters: say so, and leave it. */
                 const char *want = s->synths[r.synth].plugin;
                 if (want && *want &&
                     QFileInfo(QString::fromLocal8Bit(want)).fileName().compare(
                         QFileInfo(e.tab->loadedPath()).fileName(), Qt::CaseInsensitive) != 0) {
-                    trouble << QString("%1 (a different plug-in)").arg(sink);
+                    trouble << QString("%1 (a different plug-in)").arg(e.name);
                     done.insert(r.synth);
                     break;
                 }
                 QString why;
                 if (!e.tab->applyPatchText(patch, &why))
-                    trouble << QString("%1 (%2)").arg(sink, why);
+                    trouble << QString("%1 (%2)").arg(e.name, why);
                 done.insert(r.synth);
                 break;
             }
@@ -912,6 +962,7 @@ protected:
         /* The tracker's song may have unsaved changes; closing the window asks
          * exactly as closing its tab does. */
         if (tracker_ && !tracker_->confirmClose()) { e->ignore(); return; }
+        if (tracker_) tracker_->endRender();                       /* its Rec, finished */
         if (MixBus::instance().active()) stopMixRecord(false);      /* the take is finished, not lost */
         if (rl_) { rl_close(rl_); rl_ = nullptr; }                  /* the links it made go with it */
         /* --save-session writes here, on the clean exit: the song question
@@ -1254,6 +1305,37 @@ private:
         if (!p.isEmpty()) openSongPath(p);
     }
 
+    /* Whether two plug-in paths are the same plug-in file, as restoreSongSounds
+     * judges it: by file name, so a song moved with its plug-ins still matches. */
+    static bool samePluginFile(const QString &a, const QString &b)
+    {
+        return !QFileInfo(a).fileName().compare(QFileInfo(b).fileName(), Qt::CaseInsensitive);
+    }
+
+    /* The plug-in file each sink name of the song played, from its .sounds:
+     * the exact file, where a name alone ("Paralogy") can mean several --
+     * paralogy.dll, paralogy64.dll, paralogy.vst3 -- and a patch saved from
+     * one is refused by the others. Files no longer on disk are left out. */
+    QHash<QString, QString> savedSongPlugins()
+    {
+        QHash<QString, QString> out;
+        if (!tracker_ || tracker_->songPath().isEmpty()) return out;
+        char err[512];
+        sess_file *s = sess_read(soundsPath(tracker_->songPath()).toLocal8Bit().constData(),
+                                 err, sizeof err);
+        if (!s) return out;
+        for (int i = 0; i < s->nroutes; i++) {
+            const sess_route &r = s->routes[i];
+            if (r.synth < 0 || r.synth >= s->nsynths || !r.sink) continue;
+            const char *p = s->synths[r.synth].plugin;
+            const QString name = QString::fromUtf8(r.sink);
+            if (p && *p && !out.contains(name) && QFileInfo::exists(QString::fromLocal8Bit(p)))
+                out.insert(name, QString::fromLocal8Bit(p));
+        }
+        sess_free(s);
+        return out;
+    }
+
     /* Open song, part two: the synths the song's tracks play.
      *
      * A track routed to a synth tab saves the tab's sink name ("track N sink
@@ -1268,6 +1350,7 @@ private:
     {
         if (!trkEngine_) return;
         pluginScan_.clear();             /* the folders may have moved since */
+        const QHash<QString, QString> savedPlugin = savedSongPlugins();
 
         /* The tracks naming a sink, and the names, once each in first-seen
          * order. trk_route_sink takes the engine's lock itself, so everything
@@ -1290,10 +1373,23 @@ private:
         QHash<QString, int> sinkFor;
         QStringList missing;
         int opened = 0;
+        songSinkName_.clear();
         for (const QString &full : names) {
             int id = -1;
+            const QString want = savedPlugin.value(full);
+            /* An open tab of that name is the one the song meant -- unless it
+             * holds a different file of the plug-in than the song's sound was
+             * saved from: then the song gets a tab of its own file. Nor is a
+             * tab this pass already gave another of the song's names: one
+             * opened for "Paralogy" may have been named "Paralogy 2", and the
+             * song's own "Paralogy 2" is a second synth, not the same one. */
+            const QList<int> claimed = sinkFor.values();
             for (const SinkEntry &e : sinks_)
-                if (e.name == full) { id = e.id; break; }
+                if (e.name == full && !claimed.contains(e.id) &&
+                    (want.isEmpty() || samePluginFile(e.tab->loadedPath(), want))) {
+                    id = e.id;
+                    break;
+                }
             if (id < 0) {
                 /* A second tab of one plug-in is uniquified as "name 2", so
                  * the plug-in is the name with a trailing " N" off. */
@@ -1305,7 +1401,7 @@ private:
                         if (!base[i].isDigit()) { digits = false; break; }
                     if (digits) base.truncate(sp);
                 }
-                const QString path = resolvePlugin(base);
+                const QString path = !want.isEmpty() ? want : resolvePlugin(base);
                 if (path.isEmpty()) { missing << full; continue; }
                 HostWidget *h = addSynthTab();
                 if (!loadBusy(h, path)) {
@@ -1324,8 +1420,14 @@ private:
                  * name is the full name, the base, or a spelling of it. */
                 for (const SinkEntry &e : sinks_) {
                     if (e.tab != h) continue;
-                    if (e.name == full || e.name == base ||
-                        e.name.startsWith(base)) { id = e.id; break; }
+                    /* The song's own file was loaded: this tab is the synth,
+                     * whatever name the uniquifier gave it. */
+                    if (!want.isEmpty() || e.name == full || e.name == base ||
+                        e.name.startsWith(base)) {
+                        id = e.id;
+                        if (e.name != full) songSinkName_.insert(h, full);
+                        break;
+                    }
                 }
                 if (id >= 0) opened++;
             }
@@ -1510,12 +1612,12 @@ private:
 
     /* Ends the take. `ask`: offer to move it, as a tab's recorder does -- not on
      * quit, where the file is simply left in renders/. */
-    void stopMixRecord(bool ask)
+    QString stopMixRecord(bool ask)
     {
         MixBus &mb = MixBus::instance();
         const uint64_t dropped = mb.dropped();
         const QString file = mb.stop();
-        if (file.isEmpty()) return;
+        if (file.isEmpty()) return {};
         const double secs = double(MixBus::instance().frames()) / kSampleRate;
         mixTimer_->stop();
         mixLabel_->clear();
@@ -1545,6 +1647,7 @@ private:
         statusBar()->showMessage(msg, 0);
         fprintf(stderr, "studio: %s\n", qPrintable(msg));
         fflush(stderr);
+        return msg;
     }
 
     /* File > Reload plug-in: the way back for a tab whose plug-in stopped
@@ -1719,6 +1822,7 @@ private:
         }
         tabs_->removeTab(ix);
         if (w == tracker_) {
+            tracker_->endRender();       /* a Rec still running is finished, not left recording */
             delete w;                    /* done with the engine: playback is stopped */
             tracker_ = nullptr;
             trk_set_tap(trkEngine_, nullptr, nullptr);     /* returns once no call is in flight */
@@ -1762,6 +1866,33 @@ private:
 
     /* The tracker destinations: one per synth tab, named by its plug-in. */
     struct SinkEntry { HostWidget *tab; int id; QString name; SinkCtx *ctx; };
+
+    /* Tabs reopenSongSynths opened under another name than the song gave them
+     * -- "Paralogy 2", because a tab of another Paralogy file still held
+     * "Paralogy" -- and the name the song gave. */
+    QHash<HostWidget *, QString> songSinkName_;
+
+    /* Once closeSynthsNotInSong has closed what the song does not use, the
+     * name a reopened tab was kept from is usually free again: it goes back to
+     * the song's, so the song reads as it was saved -- not as changed, and not
+     * saved next time under a name with a number it did not have. */
+    void restoreSongSinkNames()
+    {
+        for (auto it = songSinkName_.constBegin(); it != songSinkName_.constEnd(); ++it) {
+            const QString &want = it.value();
+            bool taken = false;
+            for (const SinkEntry &e : sinks_)
+                if (e.tab != it.key() && e.name == want) { taken = true; break; }
+            if (taken) continue;
+            for (SinkEntry &e : sinks_)
+                if (e.tab == it.key() && e.name != want) {
+                    e.name = want;
+                    if (trkEngine_) trk_sink_rename(trkEngine_, e.id, want.toUtf8().constData());
+                }
+        }
+        songSinkName_.clear();
+        if (tracker_) tracker_->routesChanged();
+    }
 
     QString uniqueSinkName(const QString &base, const HostWidget *exclude) const
     {

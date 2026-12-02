@@ -146,6 +146,21 @@ struct trk_view {
     void       *song_opened_ud;
     void      (*song_saved)(const char *path, void *ud);
     void       *song_saved_ud;
+    /* Rec: the shell's recorder (unset standalone), what is being recorded to
+     * a WAV, and the dialog's last choices. The recording has its own timer:
+     * the playback one rests while the view is off screen. */
+    trk_view_recorder rec;
+    int         has_rec;
+    void       *rec_ud;
+    GtkWidget  *audiobtn, *renderwin;
+    int         render_on, render_passes;
+    double      render_tail;
+    gint64      render_end_us;       /* when the last time through ended, 0 before */
+    char        render_path[4096];
+    guint       t_render;
+    int         rd_part, rd_until_stop, rd_passes;
+    double      rd_tail;
+    char        rd_dir[4096];
 
     guint       t_follow, t_reroute; /* the view's timers, removed on destroy */
     guint       follow_ms;           /* the playback timer's period now */
@@ -2333,7 +2348,7 @@ static void show_rec_state(ui *U, int rs)
 {
     if (!U->recbtn || rs == U->rec_shown) return;
     U->rec_shown = rs;
-    gtk_button_set_label(GTK_BUTTON(U->recbtn), rs == 2 ? "● Count-in…" : rs ? "● Recording" : "● Rec");
+    gtk_button_set_label(GTK_BUTTON(U->recbtn), rs == 2 ? "● Count-in…" : rs ? "● Taking" : "● Take");
     if (rs) gtk_widget_add_css_class(U->recbtn, "destructive-action");
     else gtk_widget_remove_css_class(U->recbtn, "destructive-action");
     if (rs == 1) status(U, "recording -- play the keys; F7 or Stop ends the take");
@@ -3328,6 +3343,410 @@ static void on_rec_button(GtkButton *b, gpointer u)
 }
 static void on_rec_options(GtkButton *b, gpointer u) { (void)b; show_rec_options(u); }
 
+/* ---- Rec: the song or a part, to a WAV ---- */
+
+static gboolean render_tick(gpointer u);
+
+/* The recording is over: why is NULL when it ran its count. */
+static void finish_render(ui *U, const char *why)
+{
+    char msg[4400] = "", line[4600];
+    if (!U->render_on) return;
+    U->render_on = 0;
+    if (U->t_render) { g_source_remove(U->t_render); U->t_render = 0; }
+    if (U->has_rec && U->rec.stop) U->rec.stop(U->rec_ud, msg, sizeof msg);
+    if (U->audiobtn && !U->closing) {
+        gtk_button_set_label(GTK_BUTTON(U->audiobtn), "● Rec");
+        gtk_widget_remove_css_class(U->audiobtn, "destructive-action");
+    }
+    snprintf(line, sizeof line, "%s%s%s%s", msg[0] ? msg : "recorded ", msg[0] ? "" : U->render_path,
+             why ? "  -- " : "", why ? why : "");
+    if (!U->closing) status(U, line);
+}
+
+/* Records `pattern` looped (-1: the song from its start) `passes` times (0:
+ * until Stop) into path, ringing out `tail` seconds after the end. */
+static int start_render(ui *U, int pattern, int passes, double tail, const char *path)
+{
+    char why[512] = "", msg[4700];
+    if (U->render_on || !U->has_rec) return -1;
+    trk_stop(U->e);                       /* the mix starts silent of the last playing */
+    if (U->rec.start(U->rec_ud, path, why, sizeof why)) {
+        snprintf(msg, sizeof msg, "could not record to %s: %s", path, why[0] ? why : "no reason given");
+        status(U, msg);
+        return -1;
+    }
+    U->render_on = 1;
+    U->render_passes = passes;
+    U->render_tail = tail;
+    U->render_end_us = 0;
+    snprintf(U->render_path, sizeof U->render_path, "%s", path);
+    if (pattern < 0) trk_play_passes(U->e, TRK_PLAY_SONG, 0, 0, passes);
+    else trk_play_passes(U->e, TRK_PLAY_PATTERN, pattern, 0, passes);
+    gtk_widget_add_css_class(U->audiobtn, "destructive-action");
+    U->t_render = g_timeout_add(100, render_tick, U);
+    render_tick(U);
+    gtk_widget_grab_focus(U->area);
+    return 0;
+}
+
+static gboolean render_tick(gpointer u)
+{
+    ui *U = u;
+    trk_poll_state ps;
+    double secs;
+    char t[96];
+    if (!U->render_on) { U->t_render = 0; return G_SOURCE_REMOVE; }
+    secs = U->rec.seconds ? U->rec.seconds(U->rec_ud) : -1;
+    if (secs < 0) {
+        trk_stop(U->e);
+        U->t_render = 0;                  /* finish_render must not remove the running source */
+        finish_render(U, "stopped from the studio");
+        return G_SOURCE_REMOVE;
+    }
+    trk_poll(U->e, &ps);
+    if (!ps.playing) { U->t_render = 0; finish_render(U, "stopped"); return G_SOURCE_REMOVE; }
+    if (ps.ended) {
+        const gint64 now = g_get_monotonic_time();
+        if (!U->render_end_us) U->render_end_us = now;
+        if (now - U->render_end_us >= (gint64)(U->render_tail * 1e6)) {
+            trk_stop(U->e);
+            U->t_render = 0;
+            finish_render(U, NULL);
+            return G_SOURCE_REMOVE;
+        }
+    }
+    snprintf(t, sizeof t, "■ Stop  %d:%02d", (int)secs / 60, (int)secs % 60);
+    if (ps.ended) snprintf(t + strlen(t), sizeof t - strlen(t), "  ringing out");
+    else if (ps.pass > 0 && U->render_passes)
+        snprintf(t + strlen(t), sizeof t - strlen(t), "  %d/%d", ps.pass, U->render_passes);
+    else if (ps.pass > 0)
+        snprintf(t + strlen(t), sizeof t - strlen(t), "  pass %d", ps.pass);
+    gtk_button_set_label(GTK_BUTTON(U->audiobtn), t);
+    return G_SOURCE_CONTINUE;
+}
+
+typedef struct {
+    ui *U;
+    GtkWidget *win, *song, *part, *partdd, *counted, *untilstop, *passes, *tail, *path;
+    int *pats;                            /* the pattern of each order entry, as partdd lists them */
+    char **labels;                        /* "Verse" -- the part's name, for the file name */
+    int  npats;
+    int  touched;                         /* the path typed or browsed: no longer suggested */
+    int  asked;                           /* the file dialog asked about replacing it */
+    int  setting;                         /* the path being set from here, not typed */
+} renderdlg;
+
+/* A name a file system takes, in place. */
+static void file_safe(char *s)
+{
+    for (; *s; s++)
+        if (strchr("/\\:*?\"<>| \t", *s)) *s = '-';
+}
+
+/* The file name follows the choice until it is typed or browsed to: beside
+ * the song (or the last recording), named after it and the part. */
+static void render_suggest(renderdlg *D)
+{
+    ui *U = D->U;
+    char *dir, base[1024], *full, name[1200];
+    if (D->touched) return;
+    if (U->rd_dir[0]) dir = g_strdup(U->rd_dir);
+    else if (U->path[0]) dir = g_path_get_dirname(U->path);
+    else dir = g_strdup(g_get_home_dir());
+    if (U->path[0]) {
+        char *b = g_path_get_basename(U->path), *dot = strrchr(b, '.');
+        if (dot && dot != b) *dot = 0;
+        snprintf(base, sizeof base, "%s", b);
+        g_free(b);
+    } else {
+        snprintf(base, sizeof base, "song");
+    }
+    if (gtk_check_button_get_active(GTK_CHECK_BUTTON(D->part)) && D->npats) {
+        guint i = gtk_drop_down_get_selected(GTK_DROP_DOWN(D->partdd));
+        snprintf(name, sizeof name, "%s-%s", base, i < (guint)D->npats ? D->labels[i] : "part");
+    } else {
+        snprintf(name, sizeof name, "%s", base);
+    }
+    file_safe(name);
+    snprintf(name + strlen(name), sizeof name - strlen(name), ".wav");
+    full = g_build_filename(dir, name, NULL);
+    D->setting = 1;
+    gtk_editable_set_text(GTK_EDITABLE(D->path), full);
+    D->setting = 0;
+    g_free(full);
+    g_free(dir);
+}
+
+static void rd_toggled(GtkCheckButton *b, gpointer u) { (void)b; render_suggest(u); }
+
+static void rd_part_picked(GObject *o, GParamSpec *ps, gpointer u)
+{
+    renderdlg *D = u;
+    (void)o; (void)ps;
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(D->part), TRUE);
+    render_suggest(D);
+}
+
+static void rd_passes_changed(GtkSpinButton *b, gpointer u)
+{
+    renderdlg *D = u;
+    (void)b;
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(D->counted), TRUE);
+}
+
+static void rd_path_changed(GtkEditable *ed, gpointer u)
+{
+    renderdlg *D = u;
+    (void)ed;
+    if (D->setting) return;
+    D->touched = 1;
+    D->asked = 0;
+}
+
+static void rd_browsed(GObject *src, GAsyncResult *res, gpointer u)
+{
+    renderdlg *D = u;
+    GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
+    char *p = f ? g_file_get_path(f) : NULL;
+    if (p) {
+        D->setting = 1;
+        gtk_editable_set_text(GTK_EDITABLE(D->path), p);
+        D->setting = 0;
+        D->touched = D->asked = 1;
+    }
+    g_free(p);
+    if (f) g_object_unref(f);
+}
+
+static void rd_browse(GtkButton *b, gpointer u)
+{
+    renderdlg *D = u;
+    GtkFileDialog *fd = gtk_file_dialog_new();
+    GFile *gf = g_file_new_for_path(gtk_editable_get_text(GTK_EDITABLE(D->path)));
+    (void)b;
+    gtk_file_dialog_set_title(fd, "Record to");
+    gtk_file_dialog_set_initial_file(fd, gf);
+    gtk_file_dialog_save(fd, GTK_WINDOW(D->win), NULL, rd_browsed, D);
+    g_object_unref(gf);
+    g_object_unref(fd);
+}
+
+/* The choices taken, the window closed, the recording begun. */
+static void rd_go(renderdlg *D, const char *path)
+{
+    ui *U = D->U;
+    const int part = gtk_check_button_get_active(GTK_CHECK_BUTTON(D->part)) && D->npats;
+    const guint i = gtk_drop_down_get_selected(GTK_DROP_DOWN(D->partdd));
+    const int pattern = part && i < (guint)D->npats ? D->pats[i] : -1;
+    char *p = g_strdup(path), *dir = g_path_get_dirname(path);
+    U->rd_part = part;
+    U->rd_until_stop = gtk_check_button_get_active(GTK_CHECK_BUTTON(D->untilstop));
+    U->rd_passes = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(D->passes));
+    U->rd_tail = gtk_spin_button_get_value(GTK_SPIN_BUTTON(D->tail));
+    snprintf(U->rd_dir, sizeof U->rd_dir, "%s", dir);
+    g_free(dir);
+    gtk_window_destroy(GTK_WINDOW(D->win));        /* D goes with it */
+    start_render(U, pattern, U->rd_until_stop ? 0 : U->rd_passes, U->rd_tail, p);
+    g_free(p);
+}
+
+static void rd_replace_answer(GObject *src, GAsyncResult *res, gpointer u)
+{
+    renderdlg *D = u;
+    const int b = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(src), res, NULL);
+    if (b == 1) {
+        char *p = g_strdup(gtk_editable_get_text(GTK_EDITABLE(D->path)));
+        rd_go(D, p);
+        g_free(p);
+    }
+}
+
+static void rd_record(GtkButton *b, gpointer u)
+{
+    renderdlg *D = u;
+    char *p = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(D->path)))), *dir;
+    (void)b;
+    if (!*p) { gtk_widget_grab_focus(D->path); g_free(p); return; }
+    {   /* no extension: a .wav one */
+        char *base = g_path_get_basename(p);
+        if (!strchr(base, '.')) { char *q = g_strconcat(p, ".wav", NULL); g_free(p); p = q; }
+        g_free(base);
+    }
+    D->setting = 1;
+    gtk_editable_set_text(GTK_EDITABLE(D->path), p);
+    D->setting = 0;
+    dir = g_path_get_dirname(p);
+    if (!g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        GtkAlertDialog *a = gtk_alert_dialog_new("There is no folder %s.", dir);
+        gtk_alert_dialog_show(a, GTK_WINDOW(D->win));
+        g_object_unref(a);
+    } else if (g_file_test(p, G_FILE_TEST_EXISTS) && !D->asked) {
+        static const char *const btn[] = { "Cancel", "Replace", NULL };
+        char *base = g_path_get_basename(p);
+        GtkAlertDialog *a = gtk_alert_dialog_new("%s already exists. Replace it?", base);
+        gtk_alert_dialog_set_buttons(a, btn);
+        gtk_alert_dialog_set_cancel_button(a, 0);
+        gtk_alert_dialog_set_default_button(a, 1);
+        gtk_alert_dialog_choose(a, GTK_WINDOW(D->win), NULL, rd_replace_answer, D);
+        g_object_unref(a);
+        g_free(base);
+    } else {
+        rd_go(D, p);
+    }
+    g_free(dir);
+    g_free(p);
+}
+
+static void rd_cancel(GtkButton *b, gpointer u) { (void)b; gtk_window_destroy(GTK_WINDOW(((renderdlg *)u)->win)); }
+
+static void rd_gone(GtkWidget *w, gpointer u)
+{
+    renderdlg *D = u;
+    int i;
+    (void)w;
+    D->U->renderwin = NULL;
+    for (i = 0; i < D->npats; i++) g_free(D->labels[i]);
+    g_free(D->labels);
+    g_free(D->pats);
+    g_free(D);
+}
+
+/* Asks what to record -- the song, or one of its parts; how many times
+ * through, or until Stop; and where the WAV goes -- then records it. */
+static void show_render_dialog(ui *U)
+{
+    renderdlg *D;
+    GtkWidget *grid, *box, *row, *browse, *buttons, *cancel, *go, *l;
+    const char **items;
+    int i;
+
+    if (U->render_on || !U->has_rec) return;
+    if (U->renderwin) { gtk_window_present(GTK_WINDOW(U->renderwin)); return; }
+    D = g_new0(renderdlg, 1);
+    D->U = U;
+    trk_lock(U->e);
+    {
+        const trk_song *s = trk_song_of(U->e);
+        D->npats = s->norder;
+        D->pats = g_new0(int, (gsize)D->npats + 1);
+        D->labels = g_new0(char *, (gsize)D->npats + 1);
+        items = g_new0(const char *, (gsize)D->npats + 1);
+        for (i = 0; i < D->npats; i++) {
+            char lbl[TRK_NAME_LEN + 8];
+            trk_part_label(s, s->order[i], lbl);
+            D->pats[i] = s->order[i];
+            D->labels[i] = g_strdup(lbl);
+            items[i] = g_strdup_printf("%d  %s", i + 1, lbl);
+        }
+    }
+    trk_unlock(U->e);
+
+    D->win = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(D->win), "Record to a WAV file");
+    gtk_window_set_transient_for(GTK_WINDOW(D->win), parent_window(U));
+    gtk_window_set_modal(GTK_WINDOW(D->win), TRUE);
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 14);
+    gtk_widget_set_margin_start(grid, 16); gtk_widget_set_margin_end(grid, 16);
+    gtk_widget_set_margin_top(grid, 14);   gtk_widget_set_margin_bottom(grid, 14);
+
+    /* Record: the whole song, or one part. */
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    D->song = gtk_check_button_new_with_label("The whole song");
+    D->part = gtk_check_button_new_with_label("One part:");
+    gtk_check_button_set_group(GTK_CHECK_BUTTON(D->part), GTK_CHECK_BUTTON(D->song));
+    D->partdd = gtk_drop_down_new_from_strings(items);
+    if (D->npats) {
+        const int at = U->part_at < 0 ? 0 : U->part_at >= D->npats ? D->npats - 1 : U->part_at;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(D->partdd), (guint)at);
+    }
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(U->rd_part ? D->part : D->song), TRUE);
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_append(GTK_BOX(row), D->part);
+    gtk_box_append(GTK_BOX(row), D->partdd);
+    gtk_box_append(GTK_BOX(box), D->song);
+    gtk_box_append(GTK_BOX(box), row);
+    l = gtk_label_new("Record");
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+    gtk_widget_set_valign(l, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), l, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), box, 1, 0, 1, 1);
+
+    /* Length: a number of times through, or until Stop. */
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    D->counted = gtk_check_button_new_with_label("Times through:");
+    D->untilstop = gtk_check_button_new_with_label("Until I press Stop");
+    gtk_check_button_set_group(GTK_CHECK_BUTTON(D->untilstop), GTK_CHECK_BUTTON(D->counted));
+    D->passes = gtk_spin_button_new_with_range(1, 999, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(D->passes), U->rd_passes);
+    gtk_widget_set_tooltip_text(D->passes, "How many times the song, or the part, plays before the recording ends");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(U->rd_until_stop ? D->untilstop : D->counted), TRUE);
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_append(GTK_BOX(row), D->counted);
+    gtk_box_append(GTK_BOX(row), D->passes);
+    gtk_box_append(GTK_BOX(box), row);
+    gtk_box_append(GTK_BOX(box), D->untilstop);
+    l = gtk_label_new("Length");
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+    gtk_widget_set_valign(l, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), l, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), box, 1, 1, 1, 1);
+
+    D->tail = rec_row(grid, 2, "Ring out after the end (s)", gtk_spin_button_new_with_range(0, 30, 0.5));
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(D->tail), 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(D->tail), U->rd_tail);
+    gtk_widget_set_tooltip_text(D->tail, "After the last time through, keep recording this long, so releases "
+                                         "and echoes ring out instead of being cut off");
+    gtk_widget_set_halign(D->tail, GTK_ALIGN_START);
+
+    /* Save to: a path, typed or browsed to. */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    D->path = gtk_entry_new();
+    gtk_widget_set_hexpand(D->path, TRUE);
+    gtk_widget_set_size_request(D->path, 380, -1);
+    browse = gtk_button_new_with_label("Browse…");
+    gtk_box_append(GTK_BOX(row), D->path);
+    gtk_box_append(GTK_BOX(row), browse);
+    rec_row(grid, 3, "Save to", row);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    cancel = gtk_button_new_with_label("Cancel");
+    go = gtk_button_new_with_label("● Record");
+    gtk_widget_add_css_class(go, "suggested-action");
+    gtk_box_append(GTK_BOX(buttons), cancel);
+    gtk_box_append(GTK_BOX(buttons), go);
+    gtk_grid_attach(GTK_GRID(grid), buttons, 0, 4, 2, 1);
+
+    render_suggest(D);
+    g_signal_connect(D->song, "toggled", G_CALLBACK(rd_toggled), D);
+    g_signal_connect(D->partdd, "notify::selected", G_CALLBACK(rd_part_picked), D);
+    g_signal_connect(D->passes, "value-changed", G_CALLBACK(rd_passes_changed), D);
+    g_signal_connect(D->path, "changed", G_CALLBACK(rd_path_changed), D);
+    g_signal_connect(D->path, "activate", G_CALLBACK(rd_record), D);
+    g_signal_connect(browse, "clicked", G_CALLBACK(rd_browse), D);
+    g_signal_connect(go, "clicked", G_CALLBACK(rd_record), D);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(rd_cancel), D);
+    g_signal_connect(D->win, "destroy", G_CALLBACK(rd_gone), D);
+    for (i = 0; i < D->npats; i++) g_free((gpointer)items[i]);
+    g_free((gpointer)items);
+    gtk_window_set_child(GTK_WINDOW(D->win), grid);
+    gtk_window_set_default_widget(GTK_WINDOW(D->win), go);
+    U->renderwin = D->win;
+    g_object_set_data(G_OBJECT(D->win), "renderdlg", D);    /* for the scripted drive */
+    gtk_window_present(GTK_WINDOW(D->win));
+}
+
+static void on_audio_button(GtkButton *b, gpointer u)
+{
+    ui *U = u;
+    (void)b;
+    if (U->render_on) { trk_stop(U->e); finish_render(U, "stopped"); }
+    else show_render_dialog(U);
+}
+
 /* The panic is a shortcut on the view, in the capture phase: Escape and F12 must
  * release every note wherever the focus is -- a name field, a spin button -- not
  * only in the grid. */
@@ -3737,11 +4156,18 @@ static GtkWidget *tracker_view_new(ui *U)
         g_signal_connect(b, "clicked", G_CALLBACK(on_button), ui_ref_new(U, i, G_OBJECT(b)));
         gtk_box_append(GTK_BOX(bar), b);
         if (i == 3) {
-            GtkWidget *rb = gtk_button_new_with_label("● Rec"), *ob = gtk_button_new_with_label("Rec…");
+            GtkWidget *rb = gtk_button_new_with_label("● Take"), *ob = gtk_button_new_with_label("Take…");
+            GtkWidget *ab = gtk_button_new_with_label("● Rec");
+            U->audiobtn = ab;
+            gtk_widget_set_tooltip_text(ab, "Record the song, or one part, to a WAV file: everything the studio plays");
+            gtk_widget_set_focus_on_click(ab, FALSE);
+            gtk_widget_set_visible(ab, U->has_rec);
+            g_signal_connect(ab, "clicked", G_CALLBACK(on_audio_button), U);
+            gtk_box_append(GTK_BOX(bar), ab);
             U->recbtn = rb;
-            gtk_widget_set_tooltip_text(rb, "Record: play, and write the notes you play into the pattern, on the "
-                                            "cursor's track (F7)");
-            gtk_widget_set_tooltip_text(ob, "Recording options: count-in, metronome, quantizing, MIDI input");
+            gtk_widget_set_tooltip_text(rb, "Record a take: play, and write the notes you play into the pattern, "
+                                            "on the cursor's track (F7)");
+            gtk_widget_set_tooltip_text(ob, "Take options: count-in, metronome, quantizing, MIDI input");
             gtk_widget_set_focus_on_click(rb, FALSE);
             gtk_widget_set_focus_on_click(ob, FALSE);
             g_signal_connect(rb, "clicked", G_CALLBACK(on_rec_button), U);
@@ -4083,6 +4509,34 @@ static void pump(int ms)
     while (g_get_monotonic_time() < end) g_main_context_iteration(NULL, FALSE);
 }
 
+/* A stand-in for a studio's recorder: Rec's button and dialog appear, and what
+ * it was asked to do is kept for the checks. No file is written. */
+static struct { char path[4096]; int starts, stops; gint64 since; double secs; } g_frec;
+
+static int frec_start(void *ud, const char *path, char *why, size_t n)
+{
+    (void)ud; (void)why; (void)n;
+    snprintf(g_frec.path, sizeof g_frec.path, "%s", path);
+    g_frec.starts++;
+    g_frec.since = g_get_monotonic_time();
+    return 0;
+}
+
+static void frec_stop(void *ud, char *msg, size_t n)
+{
+    (void)ud;
+    g_frec.stops++;
+    g_frec.secs = g_frec.since ? (g_get_monotonic_time() - g_frec.since) / 1e6 : -1;
+    g_frec.since = 0;
+    snprintf(msg, n, "wrote %s", g_frec.path);
+}
+
+static double frec_seconds(void *ud)
+{
+    (void)ud;
+    return g_frec.since ? (g_get_monotonic_time() - g_frec.since) / 1e6 : -1;
+}
+
 static void shot_of(GtkWidget *w, const char *name)
 {
     int width = gtk_widget_get_width(w), height = gtk_widget_get_height(w);
@@ -4270,6 +4724,58 @@ static gboolean uitest(gpointer u)
         pump(100);
         check(trk_recording(U->e) == 0 && !trk_playing(U->e), "Stop ends it");
     }
+    {   /* Rec: the dialog asks what, how long and where; a counted recording
+         * ends by itself, after its ring-out; one until Stop ends on Stop. */
+        static const trk_view_recorder fake = { frec_start, frec_stop, frec_seconds };
+        char wav[4200], *suggested = NULL;
+        renderdlg *D;
+        int pat = -1, listed = -1;
+        double want = -1;
+        gint64 t0;
+        check(!gtk_widget_get_visible(U->audiobtn), "no recorder, no Rec button");
+        trk_view_set_recorder(U, &fake, NULL);
+        check(gtk_widget_get_visible(U->audiobtn), "a recorder shows it");
+        g_signal_emit_by_name(U->audiobtn, "clicked");
+        pump(200);
+        D = U->renderwin ? g_object_get_data(G_OBJECT(U->renderwin), "renderdlg") : NULL;
+        check(D != NULL, "Rec opens the dialog");
+        if (D) {
+            guint sel;
+            listed = (int)g_list_model_get_n_items(gtk_drop_down_get_model(GTK_DROP_DOWN(D->partdd)));
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(D->part), TRUE);
+            sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(D->partdd));
+            pat = sel < (guint)D->npats ? D->pats[sel] : -1;
+            suggested = g_strdup(gtk_editable_get_text(GTK_EDITABLE(D->path)));
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(D->passes), 2);
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(D->tail), 0.5);
+            snprintf(wav, sizeof wav, "%s/rec.wav", g_outdir);
+            gtk_editable_set_text(GTK_EDITABLE(D->path), wav);
+            rd_record(NULL, D);                      /* the window goes, the recording starts */
+        }
+        check(listed == trk_song_of(U->e)->norder, "the dialog lists every part of the song");
+        check(suggested && g_str_has_suffix(suggested, ".wav") && strchr(suggested, '-'),
+              "it suggests a WAV named after the song and the part");
+        g_free(suggested);
+        check(U->render_on && g_frec.starts == 1 && !strcmp(g_frec.path, wav) && !U->renderwin,
+              "Record starts recording to the path chosen");
+        if (pat >= 0) {
+            const trk_song *s = trk_song_of(U->e);
+            want = 2 * s->pattern[pat].rows * 60.0 / (s->bpm * (s->lpb > 0 ? s->lpb : 4)) + 0.5;
+        }
+        t0 = g_get_monotonic_time();
+        while (U->render_on && g_get_monotonic_time() - t0 < 30000000) pump(20);
+        printf("  the part twice and 0.5 s more: %.2f s, expected %.2f\n", g_frec.secs, want);
+        check(!U->render_on && g_frec.stops == 1 && !trk_playing(U->e), "it ends by itself, and stops the song");
+        check(want > 0 && fabs(g_frec.secs - want) < 0.35, "after two times through and the ring-out");
+        check(!strcmp(gtk_button_get_label(GTK_BUTTON(U->audiobtn)), "● Rec"), "and Rec says so");
+        start_render(U, -1, 0, 2.0, wav);           /* the song, until Stop */
+        pump(400);
+        check(U->render_on && trk_playing(U->e), "until Stop: it plays on");
+        key(U, GDK_KEY_F8);
+        pump(300);
+        check(!U->render_on && g_frec.stops == 2, "and Stop ends the recording at once");
+        trk_view_set_recorder(U, NULL, NULL);
+    }
     {   /* Space is edit mode now: it toggles, and with it off the note keys only play. */
         const int was = U->ed.edit;
         key(U, GDK_KEY_space);
@@ -4336,6 +4842,8 @@ trk_view *trk_view_new(trk_engine *e)
     U->saved = malloc(sizeof *U->saved);
     trk_song_init(U->saved);
     trk_editor_init(&U->ed);
+    U->rd_passes = 1;                     /* Rec's first offer: once through, 2 s to ring out */
+    U->rd_tail = 2.0;
     return U;
 }
 
@@ -4398,6 +4906,22 @@ void trk_view_set_song_saved(trk_view *v, void (*cb)(const char *path, void *ud)
     U->song_saved_ud = ud;
 }
 
+void trk_view_set_recorder(trk_view *v, const trk_view_recorder *api, void *ud)
+{
+    ui *U = v;
+    if (U->render_on && !api) { trk_stop(U->e); finish_render(U, "the recorder went away"); }
+    U->has_rec = api && api->start && api->stop && api->seconds;
+    if (api) U->rec = *api;
+    U->rec_ud = ud;
+    if (U->audiobtn) gtk_widget_set_visible(U->audiobtn, U->has_rec);
+}
+
+void trk_view_end_render(trk_view *v)
+{
+    ui *U = v;
+    if (U->render_on) { trk_stop(U->e); finish_render(U, "the tracker closed"); }
+}
+
 void trk_view_set_song_opened(trk_view *v, void (*cb)(void *ud), void *ud)
 {
     ui *U = v;
@@ -4442,6 +4966,8 @@ static gboolean free_view_later(gpointer u)
 void trk_view_free(trk_view *v)
 {
     ui *U = v;
+    if (U->render_on) { trk_stop(U->e); finish_render(U, "the tracker closed"); }
+    if (U->renderwin) gtk_window_destroy(GTK_WINDOW(U->renderwin));
     U->closing = 1;                       /* every callback that checks it stands down */
     if (U->t_follow) { g_source_remove(U->t_follow); U->t_follow = 0; }
     if (U->t_reroute) { g_source_remove(U->t_reroute); U->t_reroute = 0; }

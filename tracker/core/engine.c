@@ -99,6 +99,7 @@ typedef struct { char name[TRK_PATH_LEN]; drumkit *dk; } kit_slot;
 typedef struct {
     unsigned tick;
     int      order, pattern, row;
+    int      pass;                       /* the times through already made, as of this row */
     int      held[TRK_TRACKS], held_ch[TRK_TRACKS];
 } pos_mark;
 
@@ -176,6 +177,15 @@ struct trk_engine {
     int             held_ch[TRK_TRACKS];
     pos_mark        pos[POS_RING];
     unsigned        npos;
+    /* A counted play (trk_play_passes): the times through to make, 0 for
+     * endless, and those made. Once the last is laid down no row follows:
+     * `ended`, and end_tick is where the next row would have been, which is
+     * where what the tracks held is released (end_released). end_held keeps
+     * what that release ended, for a rewind that takes it back off the queue. */
+    int             pass_limit, pass;
+    int             ended, end_released;
+    unsigned        end_tick;
+    int             end_held[TRK_TRACKS], end_held_ch[TRK_TRACKS];
 
     /* The level meters: a note's velocity as it sounds, falling away. */
     float           meter[TRK_TRACKS];
@@ -284,7 +294,9 @@ static int is_sampled(const trk_track *k) { return k->samples[0] != 0; }
 static void push_sample_gain(trk_engine *e, unsigned tick, int asap, int op, int kit,
                              int note, int vel, double gain, int track)
 {
-    int control = op != SEV_PLAY && op != SEV_AUDITION;
+    /* A metronome click is a sound, as a hit is: one lost to a full list is a
+     * missed click, while a SILENCE it pushed out would be a panic that rings. */
+    int control = op != SEV_PLAY && op != SEV_AUDITION && op != SEV_CLICK;
     pthread_mutex_lock(&e->smx);
     if (e->nsev >= (control ? SEV_MAX : SEV_MAX - 1)) {
         if (!control) { pthread_mutex_unlock(&e->smx); return; }
@@ -321,13 +333,17 @@ static int hit_velocity(const trk_track *k, int cell_velocity)
 
 /* Pending hits at `tick` and after gone -- or all of them. At, too: a rewind
  * schedules the row at the queue's own tick again (see rewind_locked), and a
- * hit kept there as well would play twice. */
-static void drop_samples(trk_engine *e, int all, unsigned tick)
+ * hit kept there as well would play twice. Clicks before `keep_clicks_before`
+ * stay: those are a take's count-in, which comes before the first row and so
+ * is not laid down again by the rows a rewind schedules. */
+static void drop_samples(trk_engine *e, int all, unsigned tick, unsigned keep_clicks_before)
 {
     int i, j;
     pthread_mutex_lock(&e->smx);
     for (i = j = 0; i < e->nsev; i++)
-        if (!all && (e->sev[i].asap || e->sev[i].tick < tick)) e->sev[j++] = e->sev[i];
+        if (!all && (e->sev[i].asap || e->sev[i].tick < tick ||
+                     (e->sev[i].op == SEV_CLICK && e->sev[i].tick < keep_clicks_before)))
+            e->sev[j++] = e->sev[i];
     e->nsev = j;
     pthread_mutex_unlock(&e->smx);
 }
@@ -529,6 +545,38 @@ static void unschedule(trk_engine *e)
     snd_seq_remove_events(e->seq, rm);
 }
 
+/* MIDI clock events carry this tag, every other event 0, so that a rewind can
+ * take the clock back apart from the rest. */
+#define CLOCK_TAG 1
+
+/* What a rewind takes back: every note and controller still queued, and every
+ * clock after the tick `cur`. A clock AT `cur` stays. A rewind cannot tell
+ * whether the kernel has delivered that tick's events yet, and the schedule
+ * goes on from the first clock after `cur`, so the clock at `cur` is either
+ * delivered already or left to be delivered. Removed here, it would be lost,
+ * and a synced arpeggiator would be a pulse behind until the next start. The
+ * rows can be laid down again at `cur` instead (see rewind_locked); the clock
+ * cannot, because a pulse sent twice is as wrong as a pulse missing. */
+static void unschedule_from(trk_engine *e, unsigned cur)
+{
+    snd_seq_remove_events_t *rm;
+    snd_seq_timestamp_t after;
+    snd_seq_drop_output(e->seq);
+    snd_seq_remove_events_alloca(&rm);
+    snd_seq_remove_events_set_queue(rm, e->queue);
+    /* The notes and controllers: all of them. */
+    snd_seq_remove_events_set_condition(rm, SND_SEQ_REMOVE_OUTPUT | SND_SEQ_REMOVE_TAG_MATCH);
+    snd_seq_remove_events_set_tag(rm, 0);
+    snd_seq_remove_events(e->seq, rm);
+    /* The clock: from the tick after `cur` (TIME_AFTER matches at-or-after). */
+    after.tick = cur + 1;
+    snd_seq_remove_events_set_condition(rm, SND_SEQ_REMOVE_OUTPUT | SND_SEQ_REMOVE_TAG_MATCH |
+                                            SND_SEQ_REMOVE_TIME_AFTER | SND_SEQ_REMOVE_TIME_TICK);
+    snd_seq_remove_events_set_tag(rm, CLOCK_TAG);
+    snd_seq_remove_events_set_time(rm, &after);
+    snd_seq_remove_events(e->seq, rm);
+}
+
 /* ------------------------------------------------------------ scheduling */
 
 static int row_pattern(trk_engine *e)
@@ -557,6 +605,7 @@ static void schedule_row(trk_engine *e)
         m->order = e->mode == TRK_PLAY_SONG ? e->order : -1;
         m->pattern = p;
         m->row = e->row;
+        m->pass = e->pass;
         memcpy(m->held, e->held, sizeof m->held);
         memcpy(m->held_ch, e->held_ch, sizeof m->held_ch);
     }
@@ -637,9 +686,33 @@ static void schedule_row(trk_engine *e)
     if (e->replay_on && e->next_tick >= e->replay_tick) e->replay_on = 0;
     e->next_tick += TRK_PPQ / (trk_lpb_ok(s->lpb) ? s->lpb : 4);
     if (++e->row >= pt->rows) {
+        /* The end of a time through: the part's last row, or the song's. */
+        int through = 1;
         e->row = 0;
-        if (e->mode == TRK_PLAY_SONG && ++e->order >= s->norder) e->order = 0;
+        if (e->mode == TRK_PLAY_SONG) {
+            if (++e->order >= s->norder) e->order = 0;
+            else through = 0;
+        }
+        if (through && ++e->pass >= e->pass_limit && e->pass_limit > 0) {
+            e->ended = 1;
+            e->end_tick = e->next_tick;
+        }
     }
+}
+
+/* A counted play's end: every note a MIDI track holds is let go where the
+ * next row would have been. A sample hit plays out, as at a note-off row. */
+static void end_release(trk_engine *e)
+{
+    int t;
+    memcpy(e->end_held, e->held, sizeof e->end_held);
+    memcpy(e->end_held_ch, e->held_ch, sizeof e->end_held_ch);
+    for (t = 0; t < TRK_TRACKS; t++) {
+        if (e->held[t] < 0 || is_sampled(&e->song.track[t])) continue;
+        track_ev(e, t, e->end_tick, 0, 0x80 | e->held_ch[t], e->held[t], 0);
+        e->held[t] = -1;
+    }
+    e->end_released = 1;
 }
 
 /* Schedule everything up to LOOKAHEAD_S in front of the queue. */
@@ -649,11 +722,13 @@ static void top_up(trk_engine *e)
     double bpm = e->song.bpm > 0 ? e->song.bpm : 120.0;
     unsigned horizon = cur + (unsigned)(LOOKAHEAD_S * bpm / 60.0 * TRK_PPQ);
     int guard = 0;
-    while (e->next_tick <= horizon && guard++ < 64) schedule_row(e);
+    while (!e->ended && e->next_tick <= horizon && guard++ < 64) schedule_row(e);
+    if (e->ended && !e->end_released) end_release(e);
     while (e->next_clock <= horizon) {
         snd_seq_event_t ev;
         ev_base(e, &ev, e->clock_port);
         ev.type = SND_SEQ_EVENT_CLOCK;
+        snd_seq_ev_set_tag(&ev, CLOCK_TAG);           /* a rewind leaves the one at its tick */
         at_tick(e, &ev, e->next_clock);
         clock_to_sinks(e, e->next_clock, 0, 0xF8, 0, 0);
         e->next_clock += CLOCK_TICKS;
@@ -690,12 +765,12 @@ static void rewind_locked(trk_engine *e)
 {
     unsigned cur = queue_tick(e), i, n, back = 0;
 
-    unschedule(e);
-    drop_samples(e, 0, cur);
+    unschedule_from(e, cur);
+    drop_samples(e, 0, cur, e->recording ? e->rec_first_tick : 0);
     drop_sinks(e, 0, cur);
     /* Back to the first row at or after the queue's tick. At, not after: the
      * queue reports a tick once it has reached it, which is before -- and the
-     * kernel may put off -- sending that tick's events, and unschedule has just
+     * kernel may put off -- sending that tick's events, and unschedule_from has just
      * removed whatever of them was still waiting. Treated as played, such a
      * row was lost, and with it any note-off on it: a note held until Stop.
      * Played again, it costs at most a note that was already sent being sent
@@ -714,9 +789,19 @@ static void rewind_locked(trk_engine *e)
         if (e->mode == TRK_PLAY_SONG) e->order = m->order;
         memcpy(e->held, m->held, sizeof e->held);
         memcpy(e->held_ch, m->held_ch, sizeof e->held_ch);
+        e->pass = m->pass;
+        e->ended = e->end_released = 0;  /* the rows from here to the end are laid down again */
         e->npos -= back;
+    } else if (e->ended && e->end_released) {
+        /* Past the last row: only the end's release may have been taken off
+         * the queue. It goes out again -- a note-off already delivered, sent
+         * twice, ends nothing more. */
+        memcpy(e->held, e->end_held, sizeof e->held);
+        memcpy(e->held_ch, e->end_held_ch, sizeof e->held_ch);
+        e->end_released = 0;
     }
-    /* The first clock not yet delivered. */
+    /* The first clock after the queue's tick. The one at it was left on the
+     * queue by unschedule_from, delivered or still to be. */
     if (cur < e->clock_base) e->next_clock = e->clock_base;
     else e->next_clock = e->clock_base + ((cur - e->clock_base) / CLOCK_TICKS + 1) * CLOCK_TICKS;
 }
@@ -2143,7 +2228,7 @@ int trk_audition(trk_engine *e, const char *dir, const char *file, double gain_d
     return 0;
 }
 
-/* ------------------------------------------------------------- transport *//* ------------------------------------------------------------- transport */
+/* ------------------------------------------------------------- transport */
 
 static void stop_locked(trk_engine *e, int send_stop)
 {
@@ -2166,7 +2251,7 @@ static void stop_locked(trk_engine *e, int send_stop)
     for (t = 0; t < TRK_TRACKS; t++) release_track(e, t);
     /* Hits still to come go, and what is sounding fades, as a held MIDI
      * note is released: a long sample should stop when the song does. */
-    drop_samples(e, 1, 0);
+    drop_samples(e, 1, 0, 0);
     push_sample(e, 0, 1, SEV_FADE, -1, 0, 0, -1);
     e->npos = 0;
 }
@@ -2193,6 +2278,8 @@ static void play_locked(trk_engine *e, int mode, int order, int row, unsigned le
     if (row < 0 || row >= e->song.pattern[e->pattern].rows) row = 0;
     e->row = row;
     beats_rows += row;
+    e->pass = 0;
+    e->ended = e->end_released = 0;
 
     /* A queue restarted from tick zero, at the song's tempo. */
     set_tempo(e, e->song.bpm);
@@ -2227,6 +2314,16 @@ void trk_play(trk_engine *e, int mode, int order, int row)
 {
     pthread_mutex_lock(&e->lock);
     memset(e->vol_sent, 0, sizeof e->vol_sent);      /* a fresh run tells each synth its level again */
+    e->pass_limit = 0;
+    play_locked(e, mode, order, row, 0);
+    pthread_mutex_unlock(&e->lock);
+}
+
+void trk_play_passes(trk_engine *e, int mode, int order, int row, int passes)
+{
+    pthread_mutex_lock(&e->lock);
+    memset(e->vol_sent, 0, sizeof e->vol_sent);
+    e->pass_limit = passes > 0 ? passes : 0;
     play_locked(e, mode, order, row, 0);
     pthread_mutex_unlock(&e->lock);
 }
@@ -2247,18 +2344,19 @@ int trk_playing(trk_engine *e)
     return p;
 }
 
-static void position_locked(trk_engine *e, int *order, int *pattern, int *row)
+static void position_locked(trk_engine *e, int *order, int *pattern, int *row, int *pass)
 {
-    int o = -1, p = -1, r = -1;
+    int o = -1, p = -1, r = -1, n_ = -1;
     if (e->playing && e->npos) {
         unsigned cur = queue_tick(e), i, n = e->npos < POS_RING ? e->npos : POS_RING;
         /* The latest row whose time has come. Scheduled ones still ahead of
          * the queue are not playing yet, whatever has been sent. */
         for (i = 1; i <= n; i++) {
             const pos_mark *m = &e->pos[(e->npos - i) % POS_RING];
-            if (m->tick <= cur) { o = m->order; p = m->pattern; r = m->row; break; }
+            if (m->tick <= cur) { o = m->order; p = m->pattern; r = m->row; n_ = m->pass; break; }
         }
     }
+    if (pass) *pass = n_;
     if (order) *order = o;
     if (pattern) *pattern = p;
     if (row) *row = r;
@@ -2267,7 +2365,7 @@ static void position_locked(trk_engine *e, int *order, int *pattern, int *row)
 void trk_position(trk_engine *e, int *order, int *pattern, int *row)
 {
     pthread_mutex_lock(&e->lock);
-    position_locked(e, order, pattern, row);
+    position_locked(e, order, pattern, row, NULL);
     pthread_mutex_unlock(&e->lock);
 }
 
@@ -2605,10 +2703,13 @@ void trk_poll(trk_engine *e, trk_poll_state *st)
 {
     int t;
     pthread_mutex_lock(&e->lock);
-    position_locked(e, &st->order, &st->pattern, &st->row);
+    position_locked(e, &st->order, &st->pattern, &st->row, &st->pass);
+    if (st->pass >= 0) st->pass++;
     levels_locked(e, st->level);
     st->recording = recording_locked(e);
     st->playing = e->playing;
+    st->passes = e->playing ? e->pass_limit : 0;
+    st->ended = e->playing && e->ended && queue_tick(e) >= e->end_tick;
     pthread_mutex_unlock(&e->lock);
     st->xruns = trk_audio_xruns(e);
     st->quiet = !st->playing && !st->recording;
@@ -2619,11 +2720,16 @@ void trk_record_start(trk_engine *e, int mode, int order, int row)
 {
     int t;
     unsigned lead, beat0;
+    int click;
     /* The click needs the audio output; asked for before the lock, as the
      * sample sets ask. A machine without one still records, silently. */
-    if (e->ropt.metronome) audio_open(e);
+    pthread_mutex_lock(&e->lock);
+    click = e->ropt.metronome;
+    pthread_mutex_unlock(&e->lock);
+    if (click) audio_open(e);
     pthread_mutex_lock(&e->lock);
     lead = (unsigned)e->ropt.count_in * 4u * TRK_PPQ;
+    e->pass_limit = 0;
     play_locked(e, mode, order, row, lead);
     e->rec_first_tick = e->clock_base;          /* play_locked left the first row's tick here */
     e->rec_lead = lead;
@@ -2951,7 +3057,7 @@ void trk_panic(trk_engine *e)
     /* Pending sample hits go too, the due ones included -- rewind keeps
      * those, but panic means nothing scheduled survives, however close to
      * its time it was: "Panic cuts it dead." */
-    drop_samples(e, 1, 0);
+    drop_samples(e, 1, 0, 0);
     drop_sinks(e, 1, 0);
     push_sample(e, 0, 1, SEV_SILENCE, -1, 0, 0, -1);     /* every sample, now */
     for (t = 0; t < TRK_TRACKS; t++) {

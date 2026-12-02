@@ -91,6 +91,24 @@ int        trk_view_pitch_colors(trk_view *v);
 
 void       trk_view_set_song_opened(trk_view *v, void (*cb)(void *ud), void *ud);
 
+/* Rec: the shell's whole mix, written to a WAV while the song or one of its
+ * parts plays -- the mirror of the Qt TrackerHost's recorder. Unset (the
+ * standalone), there is no Rec button: the tracker hears nothing its MIDI
+ * tracks play. The api struct is copied. */
+typedef struct {
+    /* Begin writing to path: 0, or -1 with the reason in why. */
+    int    (*start)(void *ud, const char *path, char *why, size_t n);
+    /* End it; msg says what was written, for the status line. */
+    void   (*stop)(void *ud, char *msg, size_t n);
+    /* Seconds written so far; below 0 when nothing is recording -- also when
+     * the shell's recording was stopped from elsewhere. */
+    double (*seconds)(void *ud);
+} trk_view_recorder;
+void       trk_view_set_recorder(trk_view *v, const trk_view_recorder *api, void *ud);
+/* A Rec still running is finished: before the shell stops its recorder for
+ * good. trk_view_free does it too. */
+void       trk_view_end_render(trk_view *v);
+
 /* Called after a song was written to `path`, so a shell can save the sounds
  * of the synths its tracks play beside it. Unset: nothing. */
 void       trk_view_set_song_saved(trk_view *v, void (*cb)(const char *path, void *ud), void *ud);
